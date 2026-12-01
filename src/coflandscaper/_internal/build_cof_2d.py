@@ -15,6 +15,7 @@ import shutil
 import tempfile
 import warnings
 from collections.abc import Mapping, Sequence
+from itertools import combinations
 from pathlib import Path
 from typing import Any, cast
 
@@ -29,6 +30,8 @@ from .ild_ils_matrix import ChangeIld
 from .ild_ils_utils import _unwrap_fractional_z
 
 DEFAULT_X_SCALE = 0.8
+# Relative conditioning threshold for the molecular plane and projected triangle area.
+_PLANE_RTOL = 1e-6
 TOPOLOGY_INPUT_COUNTS = {
     "hcb": {"nodes": 1, "linkers": 1, "node_sites": 3},
     "sql": {"nodes": 1, "linkers": 1, "node_sites": 4},
@@ -145,8 +148,9 @@ class CofLandscaperBuilder(pm.Builder):
         """Build a PORMAKE framework and apply linker-plane alignment.
 
         The framework is first assembled with the standard PORMAKE builder. A
-        COF-Landscaper postprocessing step then aligns linker planes relative to
-        the 2D topology before the framework is returned.
+        COF-Landscaper postprocessing step then aligns each explicit linker's
+        best-fit plane using the real-atom order of its prepared fragment.
+        Collinear linkers on the connection axis need no rotation.
 
         Args:
             topology: PORMAKE topology used for framework construction.
@@ -156,35 +160,69 @@ class CofLandscaperBuilder(pm.Builder):
 
         Returns:
             Constructed framework after linker-plane alignment.
+
+        Raises:
+            ValueError: A linker needs a roll but its plane, ordered triangle
+                or projected normal is numerically unresolved.
         """
+        # PORMAKE rotates copies of these blocks without reordering their atoms.
+        triangles = {}
+        for edge in topology.edge_indices:
+            block = bbs[edge]
+            if block is not None:
+                triangles[edge] = self._linker_triangle(block)
         framework = super().build(
             topology=topology,
             bbs=bbs,
             permutations=permutations,
             **kwargs,
         )
-        self._post_align_linker_planes(framework)
+        self._post_align_linker_planes(framework, triangles)
         return framework
 
     @staticmethod
-    def _plane_normal(points: np.ndarray) -> np.ndarray | None:
-        """Estimate a best-fit plane normal from Cartesian point coordinates.
-
-        Args:
-            points: Array of shape `(n, 3)` containing 3D points.
-
-        Returns:
-            Unit normal vector, or `None` if a stable normal cannot be computed.
-        """
-        if points.shape[0] < 3:
-            return None
+    def _plane_normal(points: np.ndarray) -> np.ndarray:
+        """Fit all prepared coordinates, rejecting an unresolved normal direction."""
         centered = points - points.mean(axis=0)
-        _, _, vt = np.linalg.svd(centered, full_matrices=False)
-        n = vt[-1]
-        n_norm = np.linalg.norm(n)
-        if n_norm < 1e-8:
+        _, s, vt = np.linalg.svd(centered, full_matrices=False)
+        if len(s) < 3 or s[1] - s[2] <= _PLANE_RTOL * s[0]:
+            raise ValueError(
+                "Linker has no well-defined best-fit molecular plane."
+            )
+        return vt[-1]
+
+    @classmethod
+    def _linker_triangle(
+        cls, block: BuildingBlock
+    ) -> tuple[int, int, int] | None:
+        """Select an ordered real-atom triangle on the prepared, unplaced block.
+
+        Only an axial fragment can omit alignment: rolling it moves no atom.
+        Otherwise the triangle must span a numerically resolved area when
+        projected onto the SVD plane, relative to the squared size of the block.
+        """
+        points = block.atoms.positions
+        first, second = points[block.connection_point_indices]
+        axis = second - first
+        length = np.linalg.norm(axis)
+        if length < 1e-8:
+            raise ValueError("Linker connection markers coincide.")
+        offsets = points - first
+        span = np.linalg.norm(offsets, axis=1).max()
+        radii = np.linalg.norm(np.cross(offsets, axis / length), axis=1)
+        if radii.max() <= 1e-12 * span:
             return None
-        return n / n_norm
+
+        normal = cls._plane_normal(points)
+        real_indices = np.flatnonzero(block.atoms.numbers).tolist()
+        for i, j, k in combinations(real_indices, 3):
+            triangle = np.cross(points[j] - points[i], points[k] - points[i])
+            if abs(triangle @ normal) > _PLANE_RTOL * span**2:
+                return i, j, k
+        raise ValueError(
+            "Linker needs a well-conditioned triangle of real atoms "
+            "to orient its molecular plane."
+        )
 
     @staticmethod
     def _rotate_about_axis(
@@ -217,7 +255,8 @@ class CofLandscaperBuilder(pm.Builder):
         edge_positions: np.ndarray,
         r1: np.ndarray,
         r2: np.ndarray,
-        target_normal: np.ndarray | None,
+        target_normal: np.ndarray,
+        triangle: tuple[int, int, int],
     ) -> np.ndarray:
         """Rotate one edge building block so its plane matches a target normal.
 
@@ -225,23 +264,27 @@ class CofLandscaperBuilder(pm.Builder):
             edge_positions: Cartesian atom positions of the edge building block.
             r1: First point defining the alignment axis.
             r2: Second point defining the alignment axis.
-            target_normal: Target plane normal for alignment.
+            target_normal: Unit normal to the topology plane.
+            triangle: Real-atom indices in prepared fragment order. The fitted
+                normal points opposite their ordered cross product.
 
         Returns:
             Aligned edge positions.
         """
-        if target_normal is None:
-            return edge_positions
-
         axis = r2 - r1
         axis_norm = np.linalg.norm(axis)
         if axis_norm < 1e-8:
-            return edge_positions
+            raise ValueError("Cannot align a linker on a zero-length edge.")
         axis_u = axis / axis_norm
 
         edge_normal = cls._plane_normal(edge_positions)
-        if edge_normal is None:
-            return edge_positions
+        i, j, k = triangle
+        winding = np.cross(
+            edge_positions[j] - edge_positions[i],
+            edge_positions[k] - edge_positions[i],
+        )
+        if edge_normal @ winding > 0:
+            edge_normal = -edge_normal
 
         def _proj(v: np.ndarray) -> np.ndarray:
             return v - np.dot(v, axis_u) * axis_u
@@ -251,19 +294,10 @@ class CofLandscaperBuilder(pm.Builder):
         a_norm = np.linalg.norm(a)
         b_norm = np.linalg.norm(b)
         if a_norm < 1e-8 or b_norm < 1e-8:
-            return edge_positions
-
-        a /= a_norm
-        b /= b_norm
-        cosang = np.clip(np.dot(a, b), -1.0, 1.0)
-        angle = np.arccos(cosang)
-        if angle < 1e-8:
-            return edge_positions
-
-        sign = np.sign(np.dot(axis_u, np.cross(a, b)))
-        if sign == 0:
-            sign = 1.0
-        angle *= sign
+            raise ValueError(
+                "Plane normal parallel to the linker axis; roll is undefined."
+            )
+        angle = np.arctan2(axis_u @ np.cross(a, b), a @ b)
 
         return cls._rotate_about_axis(edge_positions, r1, axis_u, angle)
 
@@ -357,11 +391,15 @@ class CofLandscaperBuilder(pm.Builder):
 
         return (d - (rj - ri)) @ invc
 
-    def _post_align_linker_planes(self, framework) -> None:
+    def _post_align_linker_planes(
+        self, framework, triangles: Mapping[int, tuple[int, int, int] | None]
+    ) -> None:
         """Apply post-build linker plane alignment directly on framework atoms.
 
         Args:
             framework: Built framework object with pormake metadata in `info`.
+            triangles: Input-order anchor for each explicit linker, or None
+                when all its atoms lie on its connection axis.
         """
         info = framework.info
         topology = info["topology"]
@@ -370,6 +408,10 @@ class CofLandscaperBuilder(pm.Builder):
 
         topo_normal = self._topology_plane_normal(topology.atoms.cell)
         if topo_normal is None:
+            if any(anchor is not None for anchor in triangles.values()):
+                raise ValueError(
+                    "Cannot orient linkers in a degenerate topology plane."
+                )
             return
 
         cell = topology.atoms.cell
@@ -378,6 +420,9 @@ class CofLandscaperBuilder(pm.Builder):
         for e in topology.edge_indices:
             edge_bb = located_bbs[e]
             if edge_bb is None:
+                continue
+            triangle = triangles[e]
+            if triangle is None:
                 continue
 
             n1, n2 = topology.neighbor_list[e]
@@ -401,6 +446,7 @@ class CofLandscaperBuilder(pm.Builder):
                 r1,
                 r1 + d,
                 topo_normal,
+                triangle,
             )
 
         bb_atoms_list = [v.atoms for v in located_bbs if v is not None]

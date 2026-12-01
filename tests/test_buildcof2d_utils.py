@@ -4,8 +4,14 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
+from ase import Atoms
+from ase.geometry import find_mic
+from scipy.spatial.distance import pdist
+from scipy.spatial.transform import Rotation
 
 import coflandscaper as cl
 
@@ -432,12 +438,6 @@ def test_import_preserves_working_directory(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.skip(
-    reason=(
-        "Numerical-library-dependent linker orientation can flip a COF-LZU-1 "
-        "linker by 180 degrees. Re-enable after deterministic alignment (BACKLOG.md)."
-    ),
-)
 def test_manual_hcb_matches_reference(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -468,3 +468,183 @@ def test_manual_hcb_matches_reference(
         scale=False,
         primitive_cell=False,
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("shape", ["planar", "puckered", "twofold"])
+def test_linker_face_is_independent_of_roll_and_svd_sign(
+    shape: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    builder = importlib.import_module(
+        cl.BuildCOF2D.__module__
+    ).CofLandscaperBuilder
+    points = np.array(
+        [
+            [-2, 0, 0],
+            [-1, 0, 0],
+            [0, 0, 0],
+            [1, 0, 0],
+            [0, 1, 0],
+            [0, -1, 0],
+            [2, 0, 0],
+        ],
+        dtype=float,
+    )
+    if shape != "twofold":
+        points[4, 1] = 1.35
+        points[2, 1] = 1e-10  # First real triangle is ill-conditioned.
+    if shape == "puckered":
+        points[5, 0] = 0.4
+        points[5, 2] = 0.45
+    block = SimpleNamespace(
+        atoms=Atoms("XCCCNNX", positions=points),
+        connection_point_indices=[0, 6],
+    )
+    triangle = builder._linker_triangle(block)
+    assert triangle == (1, 2, 4)
+    target = np.array([0.2, 0.0, 1.0])
+    target /= np.linalg.norm(target)
+    expected = builder._align_edge_to_plane(
+        points, points[0], points[-1], target, triangle
+    )
+    # Both normals project onto z in the plane perpendicular to the x axis.
+    _, _, vt = np.linalg.svd(expected - expected.mean(axis=0))
+    np.testing.assert_allclose(vt[-1, 1], 0, atol=1e-12)
+    assert abs(vt[-1, 2]) > 0.9
+    if shape == "puckered":
+        assert abs(vt[-1, 0]) > 1e-3
+    i, j, k = triangle
+    assert (
+        np.cross(expected[j] - expected[i], expected[k] - expected[i]) @ target
+        < 0
+    )
+    np.testing.assert_allclose(pdist(expected), pdist(points), atol=1e-12)
+    # A proper rotation preserves the signed volume of the puckered fragment.
+    tetra = [1, 4, 5]
+    assert np.linalg.det(expected[tetra] - expected[0]) == pytest.approx(
+        np.linalg.det(points[tetra] - points[0]), abs=1e-12
+    )
+
+    svd = np.linalg.svd
+
+    def opposite_svd(points: np.ndarray, *, full_matrices: bool):
+        left, values, right = svd(points, full_matrices=full_matrices)
+        left[:, -1] *= -1
+        right[-1] *= -1
+        return left, values, right
+
+    frame = Rotation.from_rotvec([0.3, -1.2, 0.5])
+    origin = np.array([7.0, -3.0, 11.0])
+    for fit in (svd, opposite_svd):
+        monkeypatch.setattr(np.linalg, "svd", fit)
+        assert builder._linker_triangle(block) == triangle
+        for angle in (0, 90, 180, -47.3):
+            rolled = Rotation.from_euler("x", angle, degrees=True).apply(
+                points
+            )
+            placed = frame.apply(rolled) + origin
+            aligned = builder._align_edge_to_plane(
+                placed, placed[0], placed[-1], frame.apply(target), triangle
+            )
+            np.testing.assert_allclose(
+                aligned, frame.apply(expected) + origin, atol=1e-11, rtol=0
+            )
+
+
+@pytest.mark.unit
+def test_linker_alignment_degeneracies() -> None:
+    builder = importlib.import_module(
+        cl.BuildCOF2D.__module__
+    ).CofLandscaperBuilder
+
+    def block(real):
+        return SimpleNamespace(
+            atoms=Atoms(
+                ["X", "X", *(["C"] * len(real))],
+                positions=[[-2, 0, 0], [2, 0, 0], *real],
+            ),
+            connection_point_indices=[0, 1],
+        )
+
+    assert builder._linker_triangle(block([[1, 0, 0], [-1, 0, 0]])) is None
+    with pytest.raises(ValueError, match="triangle of real atoms"):
+        builder._linker_triangle(block([[0, 1, 0], [1, -1, 0]]))
+    with pytest.raises(ValueError, match="best-fit molecular plane"):
+        builder._linker_triangle(
+            block([[0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1.00000001]])
+        )
+    fragment = block([[0, 1, 0], [1, -1, 0], [0, -1, 0]])
+    points = fragment.atoms.positions
+    with pytest.raises(ValueError, match="parallel"):
+        builder._align_edge_to_plane(
+            points,
+            points[0],
+            points[1],
+            np.array([1, 0, 0]),
+            builder._linker_triangle(fragment),
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("permutation", [(0, 1), (1, 0)])
+def test_linker_endpoints_on_periodic_edges(
+    tmp_path: Path, permutation: tuple[int, int]
+) -> None:
+    """Use actual PORMAKE assignments and an independent minimum-image check."""
+    module = importlib.import_module(cl.BuildCOF2D.__module__)
+    fixture = Path(__file__).parent / "fixtures/cof-lzu-1"
+    blocks = []
+    for role in ("node", "linker"):
+        xyz = fixture / f"0_{role}" / f"example_{role}.xyz"
+        module._prepare_xyz_files([str(xyz)], str(tmp_path))
+        blocks.append(module.pm.BuildingBlock(str(tmp_path / xyz.name)))
+    node, linker = blocks
+    topology = module.pm.Topology(module._package_topology_dir() / "hcb.cgd")
+    module._sanitize_edge_types_inplace(topology.edge_types)
+    builder = module.CofLandscaperBuilder()
+    result = builder.build_by_type(
+        topology,
+        {0: node},
+        {(0, 0): linker},
+        permutations=dict.fromkeys(topology.edge_indices, permutation),
+    )
+    placed = result.info["located_bbs"]
+    assignments = result.info["permutations"]
+    baseline = module.pm.Builder().build_by_type(
+        topology,
+        {0: node},
+        {(0, 0): linker},
+        permutations=dict(enumerate(assignments)),
+    )
+    np.testing.assert_array_equal(result.bonds, baseline.bonds)
+    np.testing.assert_array_equal(result.bond_types, baseline.bond_types)
+    scaled = result.info["topology"]
+    cell = scaled.atoms.cell
+    periodic_edges = 0
+    for edge in scaled.edge_indices:
+        np.testing.assert_array_equal(assignments[edge], permutation)
+        left, right = scaled.neighbor_list[edge]
+        i, j = builder._find_matched_atom_indices(
+            scaled, placed, assignments, edge
+        )
+        start = placed[left.index].atoms.positions[i]
+        end = placed[right.index].atoms.positions[j]
+        displacement, length = find_mic(end - start, cell)
+        if not np.allclose(displacement, end - start):
+            periodic_edges += 1
+        markers = placed[edge].connection_points[list(permutation)]
+        np.testing.assert_allclose(
+            markers.mean(axis=0), start + displacement / 2, atol=1e-7
+        )
+        marker_axis = markers[1] - markers[0]
+        np.testing.assert_allclose(
+            marker_axis / np.linalg.norm(marker_axis),
+            displacement / length,
+            atol=1e-7,
+        )
+        np.testing.assert_allclose(
+            pdist(placed[edge].atoms.positions),
+            pdist(linker.atoms.positions),
+            atol=1e-8,
+        )
+    assert periodic_edges > 0
