@@ -26,13 +26,14 @@ from pymatgen.core import Lattice, Structure
 from pymatgen.io.cif import CifFile, CifWriter
 
 from .ild_ils_utils import (
+    _basal_frame,
     _calculate_ild,
     _generate_values,
     _slug,
+    _topology_shift,
     _unwrap_fractional_z,
     _validate_slip_path,
     _z_tag,
-    default_shift_from_cif,
     list_cifs,
 )
 
@@ -106,6 +107,176 @@ def _slip_lengths(
     return lengths
 
 
+def _prepare_layer(structure: Structure) -> Structure:
+    """Unwrap a known single layer and center it at z=0 in its basal frame."""
+    matrix = structure.lattice.matrix
+    axes = _basal_frame(matrix)
+    a, b, c = matrix @ axes.T
+    if not len(structure) or not np.isfinite(structure.frac_coords).all():
+        raise ValueError(
+            "Stacking requires a nonempty layer with finite sites."
+        )
+
+    # Reverse the c basis vector and its fractional coordinate together for
+    # a left-handed input. Rotating Cartesian positions preserves chirality.
+    z = structure.frac_coords[:, 2]
+    if c[2] < 0:
+        c = -c
+        z = -z
+    wrapped = np.mod(z, 1.0)
+    start = _unwrap_fractional_z(z)
+    images = (wrapped < start).astype(int) - np.floor(z)
+    unwrapped = z + images
+    mid = (unwrapped.min() + unwrapped.max()) / 2
+    # Choose the same whole-slab image at the seam under rotation round-off.
+    images -= np.floor(mid + 8 * np.finfo(float).eps)
+    positions = structure.cart_coords @ axes.T + images[:, None] * c
+    positions[:, 2] -= (positions[:, 2].min() + positions[:, 2].max()) / 2
+
+    return Structure(
+        [[a[0], 0, 0], [b[0], b[1], 0], [0, 0, c[2]]],
+        structure.species_and_occu,
+        positions,
+        coords_are_cartesian=True,
+        labels=structure.labels,
+        site_properties=structure.site_properties,
+    )
+
+
+def _read_layer(path: str) -> Structure:
+    """Read the prepared CIF without snapping near-special fractional sites."""
+    try:
+        structure = Structure.from_file(path, frac_tolerance=0)
+    except (np.linalg.LinAlgError, ZeroDivisionError) as exc:
+        raise ValueError(f"Invalid single-layer CIF lattice: {path}") from exc
+    return _prepare_layer(structure)
+
+
+def _stack_layer(
+    layer: Structure,
+    height: float,
+    slip: float,
+    direction: np.ndarray,
+    mode: str,
+) -> Structure:
+    """Place one or two intact copies with wrapping in the final cell only."""
+    if not math.isfinite(height) or height <= 0:
+        raise ValueError("Stacking requires a positive, finite ILD.")
+    coords = layer.cart_coords
+    thickness = np.ptp(coords[:, 2])
+    if height < thickness:
+        raise ValueError(
+            f"New ILD {height:.4f} Å < slab thickness {thickness:.4f} Å; cannot fit."
+        )
+    coords[:, 2] += height / 2
+    step = slip * direction + [0, 0, height]
+    a, b, _ = layer.lattice.matrix
+    species = layer.species_and_occu
+    labels = layer.labels
+    properties = layer.site_properties
+    repeat = step
+    if mode == "serr":
+        repeat = np.array([0, 0, 2 * height])
+        # Match the existing supercell order: both copies of each input site.
+        coords = np.stack((coords, coords + step), axis=1).reshape(-1, 3)
+        species = [sp for sp in species for _ in range(2)]
+        labels = [label for label in labels for _ in range(2)]
+        properties = {
+            key: [v for v in values for _ in range(2)]
+            for key, values in properties.items()
+        }
+    stack = Structure(
+        [a, b, repeat],
+        species,
+        coords,
+        coords_are_cartesian=True,
+        to_unit_cell=True,
+        labels=labels,
+        site_properties=properties,
+    )
+    if mode == "serr":
+        stack.relabel_sites(ignore_uniq=True)
+    return stack
+
+
+def _slip_scan(
+    layer: Structure,
+    topo: str,
+    slip_path: str | None,
+    start: float,
+    end: float | None,
+    step: float,
+    angle: float | None,
+    *,
+    print_shift: bool,
+) -> tuple[list[float], np.ndarray]:
+    """Resolve independent angle and endpoint overrides in the standard frame."""
+    if topo not in {"hcb", "sql", "sql_ab", "hcb_ab", "kgm"}:
+        raise ValueError(
+            "topo must be 'hcb', 'sql', 'sql_ab', 'hcb_ab', or 'kgm'."
+        )
+    path = _validate_slip_path(topo, slip_path)
+    automatic_end = end is None
+    if end is None or angle is None:
+        length, phi = _topology_shift(
+            layer.lattice.matrix, topo, path, print_shift=print_shift
+        )
+        if end is None:
+            end = length
+        if angle is None:
+            angle = phi
+    radians = math.radians(angle)
+    direction = np.array([math.cos(radians), math.sin(radians), 0.0])
+    return _slip_lengths(
+        start, end, step, automatic_end=automatic_end
+    ), direction
+
+
+def _write_slip_folder(
+    input_folder: str,
+    output_folder: str,
+    topo: str,
+    mode: str,
+    cof_name: str | None,
+    start: float,
+    end: float | None,
+    step: float,
+    angle: float | None,
+    slip_path: str | None,
+    *,
+    print_shift: bool,
+) -> None:
+    """Write the standalone ILS scan using the first CIF's scan settings."""
+    files = list_cifs(input_folder)
+    first = _read_layer(files[0])
+    lengths, direction = _slip_scan(
+        first,
+        topo,
+        slip_path,
+        start,
+        end,
+        step,
+        angle,
+        print_shift=print_shift,
+    )
+    target = Path(output_folder)
+    target.mkdir(parents=True, exist_ok=True)
+    for path in files:
+        layer = first if path == files[0] else _read_layer(path)
+        base = Path(path).stem
+        if cof_name:
+            match = re.search(r"_z\d+$", base)
+            prefix = cof_name + (match[0] if match else "")
+            suffix = f"_{mode}"
+        else:
+            prefix, suffix = f"{base}_{mode[:3]}", ""
+        for slip in lengths:
+            stack = _stack_layer(layer, layer.lattice.c, slip, direction, mode)
+            CifWriter(stack).write_file(
+                target / f"{prefix}_L{_slug(slip)}{suffix}.cif"
+            )
+
+
 class ChangeIld:
     """Generate structures with systematically varied interlayer distance.
 
@@ -114,7 +285,7 @@ class ChangeIld:
     vectors. Atomic positions are transformed consistently and the layer is
     recentered in the modified unit cell.
 
-    This class is used internally during construction of the ILD/ILS matrix.
+    The initial framework builder uses this operation to set the vacuum height.
     """
 
     def run(
@@ -258,7 +429,8 @@ class IlsSerr:
             ils_length_start: Minimum interlayer slipping in Å. Defaults to ``0.0``.
             ils_length_end: Maximum interlayer slipping in Å. Defaults to ``None``,
                 which uses the automatically determined default ILS shift.
-            ils_angle: In-plane slip direction in degrees. Defaults to ``None``, which
+            ils_angle: Degrees counterclockwise from a, viewed from +a × b.
+                Defaults to ``None``, which
                 uses the automatically determined default ILS direction.
             print_shift: Whether to print automatically determined shift parameters.
                 Defaults to ``False``.
@@ -270,94 +442,19 @@ class IlsSerr:
         Raises:
             ValueError: If ``topo`` or ``slip_path`` is unsupported.
         """
-        if topo not in {"hcb", "sql", "sql_ab", "hcb_ab", "kgm"}:
-            raise ValueError(
-                "topo must be 'hcb', 'sql', 'sql_ab', 'hcb_ab', or 'kgm'."
-            )
-        slip_path = _validate_slip_path(topo, slip_path)
-        topo_used = "hcb" if topo == "hcb_ab" else topo
-        Path(output_folder).mkdir(parents=True, exist_ok=True)
-        cif_files = list_cifs(input_folder)
-        automatic_end = ils_length_end is None
-        if ils_length_end is None or ils_angle is None:
-            auto_len, auto_ang = default_shift_from_cif(
-                cif_files[0],
-                topo_used,
-                print_shift=print_shift,
-                slip_path=slip_path,
-            )
-            if ils_length_end is None:
-                ils_length_end = auto_len
-            if ils_angle is None:
-                ils_angle = auto_ang
-        ils_lengths = _slip_lengths(
+        _write_slip_folder(
+            input_folder,
+            output_folder,
+            topo,
+            "serr",
+            cof_name,
             ils_length_start,
             ils_length_end,
             ils_length_step,
-            automatic_end=automatic_end,
+            ils_angle,
+            slip_path,
+            print_shift=print_shift,
         )
-
-        for input_file in cif_files:
-            base = os.path.splitext(os.path.basename(input_file))[0]
-            z_tag = None
-            match = re.search(r"_z\d+$", base)
-            if match:
-                z_tag = match.group(0).lstrip("_")
-            for slen in ils_lengths:
-                tag = f"L{_slug(slen)}"
-                if cof_name and z_tag:
-                    outname = f"{cof_name}_{z_tag}_{tag}_serr.cif"
-                elif cof_name:
-                    outname = f"{cof_name}_{tag}_serr.cif"
-                else:
-                    outname = f"{base}_ser_{tag}.cif"
-                outpath = os.path.join(output_folder, outname)
-                self._shift_serrated(input_file, outpath, slen, ils_angle)
-
-    def _shift_serrated(
-        self,
-        input_file: str,
-        output_file: str,
-        ils_length: float,
-        ils_angle_deg: float,
-    ) -> None:
-        """Write a serrated bilayer CIF with a shifted upper layer.
-
-        Args:
-            input_file: Path to the source CIF.
-            output_file: Output CIF path.
-            ils_length: Slip length in Å.
-            ils_angle_deg: Slip direction angle in degrees.
-        """
-        struct = Structure.from_file(input_file)
-        supercell = struct * (1, 1, 2)
-
-        angle_rad = math.radians(ils_angle_deg)
-        shift_cart = np.array(
-            [
-                ils_length * math.cos(angle_rad),
-                ils_length * math.sin(angle_rad),
-                0.0,
-            ]
-        )
-        fx, fy, _ = supercell.lattice.get_fractional_coords(shift_cart)
-
-        mid_z = 0.5
-        new_frac = []
-        for site in supercell.sites:
-            f = np.array(site.frac_coords, dtype=float)
-            if f[2] > mid_z:
-                f[0] += fx
-                f[1] += fy
-            new_frac.append(np.mod(f, 1.0))
-
-        out = Structure(
-            lattice=supercell.lattice,
-            species=supercell.species,
-            coords=new_frac,
-            coords_are_cartesian=False,
-        )
-        CifWriter(out).write_file(output_file, mode="wt")
 
 
 class IlsIncl:
@@ -406,7 +503,8 @@ class IlsIncl:
             ils_length_end: Maximum interlayer slipping in Å. Defaults to ``None``,
                 which uses the automatically determined default ILS shift.
             ils_length_step: Interlayer-slipping step size in Å. Defaults to ``1.0``.
-            ils_angle: In-plane slip direction in degrees. Defaults to ``None``, which
+            ils_angle: Degrees counterclockwise from a, viewed from +a × b.
+                Defaults to ``None``, which
                 uses the automatically determined default ILS direction.
             print_shift: Whether to print automatically determined shift parameters.
                 Defaults to ``False``.
@@ -418,87 +516,19 @@ class IlsIncl:
         Raises:
             ValueError: If ``topo`` or ``slip_path`` is unsupported.
         """
-        if topo not in {"hcb", "sql", "sql_ab", "hcb_ab", "kgm"}:
-            raise ValueError(
-                "topo must be 'hcb', 'sql', 'sql_ab', 'hcb_ab', or 'kgm'."
-            )
-        slip_path = _validate_slip_path(topo, slip_path)
-        topo_used = "hcb" if topo == "hcb_ab" else topo
-        Path(output_folder).mkdir(parents=True, exist_ok=True)
-        cif_files = list_cifs(input_folder)
-        automatic_end = ils_length_end is None
-        if ils_length_end is None or ils_angle is None:
-            auto_len, auto_ang = default_shift_from_cif(
-                cif_files[0],
-                topo_used,
-                print_shift=print_shift,
-                slip_path=slip_path,
-            )
-            if ils_length_end is None:
-                ils_length_end = auto_len
-            if ils_angle is None:
-                ils_angle = auto_ang
-        incl_lengths = _slip_lengths(
+        _write_slip_folder(
+            input_folder,
+            output_folder,
+            topo,
+            "incl",
+            cof_name,
             ils_length_start,
             ils_length_end,
             ils_length_step,
-            automatic_end=automatic_end,
+            ils_angle,
+            slip_path,
+            print_shift=print_shift,
         )
-
-        for input_file in cif_files:
-            base = os.path.splitext(os.path.basename(input_file))[0]
-            z_tag = None
-            match = re.search(r"_z\d+$", base)
-            if match:
-                z_tag = match.group(0).lstrip("_")
-            for ilen in incl_lengths:
-                tag = f"L{_slug(ilen)}"
-                if cof_name and z_tag:
-                    outname = f"{cof_name}_{z_tag}_{tag}_incl.cif"
-                elif cof_name:
-                    outname = f"{cof_name}_{tag}_incl.cif"
-                else:
-                    outname = f"{base}_inc_{tag}.cif"
-                outpath = os.path.join(output_folder, outname)
-                self._inclined_shift(input_file, outpath, ilen, ils_angle)
-
-    def _inclined_shift(
-        self,
-        input_file: str,
-        output_file: str,
-        ils_length: float,
-        ils_angle_deg: float,
-    ) -> None:
-        """Write an inclined CIF by tilting the $c$ lattice vector.
-
-        Args:
-            input_file: Path to the source CIF.
-            output_file: Output CIF path.
-            ils_length: Slip length in Å.
-            ils_angle_deg: Slip direction angle in degrees.
-        """
-        struct = Structure.from_file(input_file)
-
-        a_vec, b_vec, _c_vec = struct.lattice.matrix
-        c_len = struct.lattice.c
-
-        angle_rad = math.radians(ils_angle_deg)
-        x_shift = ils_length * math.cos(angle_rad)
-        y_shift = ils_length * math.sin(angle_rad)
-
-        new_c_vec = [x_shift, y_shift, c_len]
-        new_lattice = Lattice([a_vec, b_vec, new_c_vec])
-
-        cart_coords = struct.cart_coords
-        new_frac = new_lattice.get_fractional_coords(cart_coords)
-
-        new_struct = Structure(
-            lattice=new_lattice,
-            species=struct.species,
-            coords=new_frac.tolist(),
-            coords_are_cartesian=False,
-        )
-        CifWriter(new_struct).write_file(output_file, mode="wt")
 
 
 class CreateMatrix:
@@ -551,7 +581,8 @@ class CreateMatrix:
             ils_length_end: Maximum interlayer slipping in Å. Defaults to ``None``,
                 which uses the automatically determined default ILS shift.
             ils_length_step: Interlayer-slipping step size in Å. Defaults to ``1.0``.
-            ils_angle: In-plane slip direction in degrees. Defaults to ``None``, which
+            ils_angle: Degrees counterclockwise from a, viewed from +a × b.
+                Defaults to ``None``, which
                 uses the automatically determined default ILS direction.
             print_shift: Whether to print automatically determined ILS-shift parameters.
                 Defaults to ``False``.
@@ -599,6 +630,11 @@ class CreateMatrix:
             output_base_folder: Optional matrix output-base override. Defaults to
                 ``{cof_name}/2_{cof_name}_matrix``.
 
+        The input must contain one isolated layer. Its vacuum cell shear is
+        removed after unwrapping, preserving corrugation and basal geometry.
+        For a sheared cell the full basal endpoint can change the final filename
+        or point count relative to an older Cartesian XY-projected matrix.
+
         Existing CIFs are retained if their cell and ordered sites agree within
         CIF writing precision. Use separate workflow roots for distinct layer
         geometries, slip directions, grids or calculator settings.
@@ -611,7 +647,6 @@ class CreateMatrix:
         if mode not in {"incl", "serr", "both"}:
             raise ValueError("mode must be 'incl', 'serr', or 'both'.")
 
-        slip_path = _validate_slip_path(topo, self._slip_path)
         input_preopt = input_cif or os.path.join(
             cof_name,
             f"1_{cof_name}_single_layer",
@@ -626,56 +661,40 @@ class CreateMatrix:
         ):
             output_base_path = Path(cof_name) / output_base_path
 
-        with tempfile.TemporaryDirectory() as tmp_ild:
-            tmp_input_dir = os.path.join(tmp_ild, "input")
-            Path(tmp_input_dir).mkdir(parents=True, exist_ok=True)
-            shutil.copy2(
-                input_preopt,
-                os.path.join(tmp_input_dir, os.path.basename(input_preopt)),
+        layer = _read_layer(input_preopt)
+        heights = _generate_values(
+            self._ild_start, self._ild_end, self._ild_step
+        )
+        if len({_z_tag(h) for h in heights}) != len(heights):
+            raise ValueError(
+                "Duplicate target filename: this grid has multiple values with the same 0.1 Å filename tag."
             )
-            ChangeIld().run(
-                input_folder=tmp_input_dir,
-                output_folder=tmp_ild,
-                ild_start=self._ild_start,
-                ild_end=self._ild_end,
-                ild_step=self._ild_step,
-            )
-
-            if mode in {"incl", "both"}:
-                out_incl = str(Path(tmp_ild) / "incl")
-                IlsIncl().run(
-                    input_folder=tmp_ild,
-                    output_folder=out_incl,
-                    topo=topo,
-                    cof_name=cof_name,
-                    ils_length_start=self._ils_length_start,
-                    ils_length_end=self._ils_length_end,
-                    ils_length_step=self._ils_length_step,
-                    ils_angle=self._ils_angle,
-                    print_shift=self._print_shift,
-                    slip_path=slip_path,
-                )
-
-            if mode in {"serr", "both"}:
-                out_serr = str(Path(tmp_ild) / "serr")
-                IlsSerr().run(
-                    input_folder=tmp_ild,
-                    output_folder=out_serr,
-                    topo=topo,
-                    cof_name=cof_name,
-                    ils_length_start=self._ils_length_start,
-                    ils_length_end=self._ils_length_end,
-                    ils_length_step=self._ils_length_step,
-                    ils_angle=self._ils_angle,
-                    print_shift=self._print_shift,
-                    slip_path=slip_path,
-                )
-
-            # Preflight both modes before publishing any files. Comparing the
-            # CIFs also works for matrix folders generated by older releases.
-            modes = ["incl", "serr"] if mode == "both" else [mode]
+        slips, direction = _slip_scan(
+            layer,
+            topo,
+            self._slip_path,
+            self._ils_length_start,
+            self._ils_length_end,
+            self._ils_length_step,
+            self._ils_angle,
+            print_shift=self._print_shift,
+        )
+        modes = ["incl", "serr"] if mode == "both" else [mode]
+        with tempfile.TemporaryDirectory() as pending_dir:
             for tag in modes:
-                pending = Path(tmp_ild) / tag
+                pending = Path(pending_dir) / tag
+                pending.mkdir()
+                for height in heights:
+                    for slip in slips:
+                        name = f"{cof_name}_{_z_tag(height)}_L{_slug(slip)}_{tag}.cif"
+                        stack = _stack_layer(
+                            layer, height, slip, direction, tag
+                        )
+                        CifWriter(stack).write_file(pending / name)
+
+            # Preflight both modes before publishing any files.
+            for tag in modes:
+                pending = Path(pending_dir) / tag
                 for old in (output_base_path / tag).glob("*.cif"):
                     new = pending / old.name
                     if not new.is_file() or not _same_matrix_cif(old, new):
@@ -686,6 +705,6 @@ class CreateMatrix:
             for tag in modes:
                 target = output_base_path / tag
                 target.mkdir(parents=True, exist_ok=True)
-                for new in (Path(tmp_ild) / tag).glob("*.cif"):
+                for new in (Path(pending_dir) / tag).glob("*.cif"):
                     if not (target / new.name).exists():
                         shutil.copy2(new, target / new.name)

@@ -242,63 +242,32 @@ def test_sql_slip_paths(
 
 
 @pytest.mark.unit
-def test_ils_defaults_map_hcb_ab_but_not_kgm(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """This test ensures hcb_ab maps to hcb while kgm passes through."""
-    cif_dir = tmp_path / "cifs"
-    cif_dir.mkdir()
-    (cif_dir / "sample.cif").write_text("data_test\n", encoding="utf-8")
+def test_standalone_ils_topology_paths(tmp_path: Path) -> None:
+    """The standalone folder APIs apply the hexagonal path to hcb_ab and kgm."""
+    from pymatgen.core import Lattice, Structure
 
-    module = importlib.import_module(cl.IlsIncl.__module__)
-    seen: list[str] = []
-
-    def fake_default_shift(
-        _input_file: str,
-        topo: str,
-        print_shift: bool = False,
-        slip_path: str = "a/2",
-    ) -> tuple[float, float]:
-        _ = print_shift
-        assert slip_path == "a/2"
-        seen.append(topo)
-        return 1.0, 90.0
-
-    def fake_inclined_shift(
-        _self: object,
-        _input_file: str,
-        _output_file: str,
-        _ils_length: float,
-        _ils_angle_deg: float,
-    ) -> None:
-        _ = (_self, _input_file, _output_file, _ils_length, _ils_angle_deg)
-
-    def fake_serrated_shift(
-        _self: object,
-        _input_file: str,
-        _output_file: str,
-        _ils_length: float,
-        _ils_angle_deg: float,
-    ) -> None:
-        _ = (_self, _input_file, _output_file, _ils_length, _ils_angle_deg)
-
-    monkeypatch.setattr(module, "default_shift_from_cif", fake_default_shift)
-    monkeypatch.setattr(cl.IlsIncl, "_inclined_shift", fake_inclined_shift)
-    monkeypatch.setattr(cl.IlsSerr, "_shift_serrated", fake_serrated_shift)
-
-    cl.IlsIncl().run(
-        input_folder=str(cif_dir),
-        output_folder=str(tmp_path / "incl"),
-        topo="hcb_ab",
+    source = tmp_path / "input"
+    source.mkdir()
+    Structure(Lattice.orthorhombic(6, 9, 15), ["C"], [[0, 0, 0.5]]).to(
+        filename=source / "sample_z35.cif"
     )
+    cl.IlsIncl().run(str(source), str(tmp_path), "hcb_ab", ils_length_step=10)
     cl.IlsSerr().run(
-        input_folder=str(cif_dir),
-        output_folder=str(tmp_path / "serr"),
-        topo="kgm",
+        str(source), str(tmp_path), "kgm", "sheet", ils_length_step=10
     )
-
-    assert seen == ["hcb", "kgm"]
+    inclined = Structure.from_file(
+        tmp_path / "sample_z35_inc_L063.cif", frac_tolerance=0
+    )
+    a, b, c = inclined.lattice.matrix
+    np.testing.assert_allclose([c @ a, c @ b], [2 * 6, 6 * 9], atol=2e-7)
+    serrated = Structure.from_file(
+        tmp_path / "sheet_z35_L063_serr.cif", frac_tolerance=0
+    )
+    np.testing.assert_allclose(
+        serrated[1].frac_coords - serrated[0].frac_coords,
+        [1 / 3, 2 / 3, 0.5],
+        atol=1e-8,
+    )
 
 
 @pytest.mark.integration

@@ -10,7 +10,12 @@ Structure Construction
 ----------------------
 
 Classes for constructing COF structures and generating interlayer-distance
-(ILD) and interlayer-slipping (ILS) structure matrices.
+(ILD) and interlayer-slipping (ILS) structure matrices. Matrix generation
+starts from one isolated layer and defines zero slip as perpendicular AA
+stacking. An explicit ``ils_angle`` is measured from lattice vector **a**,
+counterclockwise when viewed from the positive **a** × **b** normal.
+Automatic endpoints use the full basal vector length. For sheared input
+cells the last sampled slip or its filename can differ from older matrices.
 
 .. autosummary::
    :toctree: _autosummary

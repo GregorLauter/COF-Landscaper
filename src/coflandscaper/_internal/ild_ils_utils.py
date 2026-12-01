@@ -305,14 +305,50 @@ def ab_half_diagonal_from_cif(input_file: str) -> tuple[float, float]:
 
     Returns:
         Tuple ``(length, angle_deg)`` containing the in-plane half-diagonal length
-        in Å and its angle in degrees.
+        in Å and its angle from a, counterclockwise viewed from +a × b.
     """
-    struct = Structure.from_file(input_file)
-    a_vec, b_vec, _ = struct.lattice.matrix
-    vec = 0.5 * (a_vec + b_vec)
-    vec_xy = (vec[0], vec[1])
-    length = float(np.linalg.norm(vec_xy))
-    angle = float(math.degrees(math.atan2(vec_xy[1], vec_xy[0])))
+    return default_shift_from_cif(input_file, "sql")
+
+
+def _basal_frame(matrix: np.ndarray) -> np.ndarray:
+    """Return proper rotation axes (along a, transverse, normal to a and b)."""
+    if not np.isfinite(matrix).all():
+        raise ValueError("Stacking requires finite lattice vectors.")
+    a, b, c = matrix
+    lengths = np.linalg.norm(matrix, axis=1)
+    if np.any(lengths == 0):
+        raise ValueError("Stacking requires three nonzero lattice vectors.")
+    x = a / lengths[0]
+    normal = np.cross(x, b / lengths[1])
+    sine = np.linalg.norm(normal)
+    if sine < 1e-12:
+        raise ValueError(
+            "Stacking requires noncollinear basal lattice vectors."
+        )
+    normal /= sine
+    if abs(c @ normal) < 1e-12 * lengths[2]:
+        raise ValueError("Stacking requires a nonzero normal cell height.")
+    return np.array([x, np.cross(normal, x), normal])
+
+
+def _topology_shift(
+    matrix: np.ndarray, topo: str, slip_path: str, *, print_shift: bool
+) -> tuple[float, float]:
+    """Return the full basal vector length and its angle counterclockwise from a."""
+    a, b, _ = matrix
+    if topo in {"hcb", "hcb_ab", "kgm"}:
+        vector = (a + 2 * b) / 3
+    elif slip_path == "a/2":
+        vector = a / 2
+    elif slip_path == "b/2":
+        vector = b / 2
+    else:
+        vector = (a + b) / 2
+    x, y, _ = _basal_frame(matrix)
+    length = float(np.linalg.norm(vector))
+    angle = math.degrees(math.atan2(vector @ y, vector @ x))
+    if print_shift:
+        print(f"[DEFAULT_SHIFT_VALUES] Length={length:.2f}Å Angle={angle:.2f}")
     return length, angle
 
 
@@ -347,7 +383,8 @@ def default_shift_from_cif(
 
         For ``hcb`` and ``kgm``, the shift corresponds to the symmetry-equivalent
         fractional lattice vector ``(a + 2b) / 3``. Its length and angle are
-        calculated from its in-plane Cartesian components.
+        calculated in the basal plane. Zero degrees is along a, with positive
+        angles counterclockwise as viewed from the positive a × b normal.
 
         The returned values are used as the default upper limit and direction of the
         ILS scan when explicit values are not supplied.
@@ -371,20 +408,9 @@ def default_shift_from_cif(
     if topo not in ("sql", "sql_ab", "hcb", "kgm"):
         raise ValueError("topo must be 'sql', 'sql_ab', 'hcb', or 'kgm'")
     slip_path = _validate_slip_path(topo, slip_path)
-    struct = Structure.from_file(input_file)
-    a_vec, b_vec, _ = struct.lattice.matrix
-
-    if topo in {"hcb", "kgm"}:
-        vec = (a_vec + 2.0 * b_vec) / 3.0
-    elif slip_path == "a/2":
-        vec = a_vec / 2.0
-    elif slip_path == "b/2":
-        vec = b_vec / 2.0
-    else:
-        vec = (a_vec + b_vec) / 2.0
-
-    length = float(np.linalg.norm(vec[:2]))
-    angle = float(math.degrees(math.atan2(vec[1], vec[0])))
-    if print_shift:
-        print(f"[DEFAULT_SHIFT_VALUES] Length={length:.2f}Å Angle={angle:.2f}")
-    return length, angle
+    return _topology_shift(
+        Structure.from_file(input_file).lattice.matrix,
+        topo,
+        slip_path,
+        print_shift=print_shift,
+    )
