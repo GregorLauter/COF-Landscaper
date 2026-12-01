@@ -15,7 +15,7 @@ import shutil
 import tempfile
 import warnings
 from collections.abc import Mapping, Sequence
-from itertools import combinations
+from itertools import combinations, permutations
 from pathlib import Path
 from typing import Any, cast
 
@@ -32,6 +32,8 @@ from .ild_ils_utils import _unwrap_fractional_z
 DEFAULT_X_SCALE = 0.8
 # Relative conditioning threshold for the molecular plane and projected triangle area.
 _PLANE_RTOL = 1e-6
+_NODE_RMSD_ATOL = 1e-12
+_DIRECTION_TOL = 1e-12
 TOPOLOGY_INPUT_COUNTS = {
     "hcb": {"nodes": 1, "linkers": 1, "node_sites": 3},
     "sql": {"nodes": 1, "linkers": 1, "node_sites": 4},
@@ -130,8 +132,115 @@ class PackageDatabase(pm.Database):
         super().__init__(topo_dir=default_topo_dir, bb_dir=bb_dir)
 
 
+def _clockwise_node_order(topology: Topology, slot: int) -> np.ndarray:
+    """Order periodic half-edges clockwise from −a as viewed from +a × b."""
+    a, b = topology.atoms.cell[:2]
+    normal = np.cross(a, b)
+    length = np.linalg.norm(normal)
+    if length <= _DIRECTION_TOL * np.linalg.norm(a) * np.linalg.norm(b):
+        raise ValueError(f"Undefined topology plane at node slot {slot}.")
+    x = a / np.linalg.norm(a)
+    y = np.cross(normal / length, x)
+    rays = np.asarray(
+        [n.distance_vector for n in topology.neighbor_list[slot]]
+    )
+    horizontal, vertical = -rays @ x, rays @ y
+    if np.any(
+        np.hypot(horizontal, vertical)
+        <= _DIRECTION_TOL * np.linalg.norm(rays, axis=1)
+    ):
+        raise ValueError(f"Undefined in-plane direction at node slot {slot}.")
+    angles = np.arctan2(vertical, horizontal)
+    # Both sides of the branch cut on -a must denote the first ray.
+    angles[np.abs(angles) <= _DIRECTION_TOL] = 0
+    angles %= 2 * np.pi
+    order = np.argsort(angles)
+    gaps = np.diff(angles[order], append=angles[order[0]] + 2 * np.pi)
+    if np.any(gaps <= _DIRECTION_TOL):
+        raise ValueError(
+            f"Indistinguishable outgoing directions at node slot {slot}."
+        )
+    return order
+
+
+def _node_permutation(
+    topology: Topology,
+    slot: int,
+    block: BuildingBlock,
+    supplied: Sequence[int] | None = None,
+) -> list[int]:
+    """Choose a proper rigid fit, breaking numerical ties in lattice order.
+
+    A permutation maps PORMAKE's native neighbour rows to marker ordinals.
+    The tie-break uses the markers' original atom indices. An explicit
+    assignment restricts the fit to that permutation.
+    """
+    with np.errstate(invalid="ignore", divide="ignore"):
+        target = topology.local_structure(slot).positions
+        markers = block.local_structure().positions
+    count = len(target)
+    if count not in (3, 4) or markers.shape != (count, 3):
+        raise ValueError(
+            f"Incompatible node marker count at slot {slot}: expected {count}, found {len(markers)}."
+        )
+    if not (np.isfinite(target).all() and np.isfinite(markers).all()):
+        raise ValueError(
+            f"Undefined connection direction at node slot {slot}."
+        )
+
+    if supplied is None:
+        choices = np.array(list(permutations(range(count))))
+    else:
+        indices = np.asarray(supplied)
+        if (
+            indices.ndim != 1
+            or indices.dtype.kind not in "iu"
+            or not np.array_equal(np.sort(indices), np.arange(count))
+        ):
+            raise ValueError(
+                f"Invalid explicit permutation at node slot {slot}: {supplied}."
+            )
+        choices = indices[None, :]
+
+    # Batched Kabsch fits for row vectors. Correct the last singular axis
+    # to exclude reflections, then score the rotated coordinates directly.
+    paired = markers[choices]
+    left, singular, right = np.linalg.svd(paired.transpose(0, 2, 1) @ target)
+    handedness = np.sign(np.linalg.det(left @ right))
+    left[:, :, -1] *= handedness[:, None]
+    residual = paired @ (left @ right) - target
+    rmsd = np.sqrt(np.sum(residual**2, axis=(1, 2)) / count)
+    tied = np.flatnonzero(rmsd <= rmsd.min() + _NODE_RMSD_ATOL)
+    winner = tied[0]
+    if len(tied) > 1:
+        order = _clockwise_node_order(topology, slot)
+        winner = min(
+            tied,
+            key=lambda i: tuple(
+                block.connection_point_indices[choices[i, order]]
+            ),
+        )
+
+    # Two independent axes determine a proper rotation, including for planar
+    # nodes. A reflected fit also needs a unique least singular axis.
+    s1, s2, s3 = singular[winner]
+    if s2 + handedness[winner] * s3 <= _DIRECTION_TOL * s1:
+        raise ValueError(
+            f"Rank-deficient or unresolved node orientation at slot {slot}."
+        )
+    if len(tied) > 1 and any(
+        np.linalg.norm(markers[i] - markers[j]) <= _DIRECTION_TOL
+        for i, j in combinations(range(count), 2)
+    ):
+        raise ValueError(
+            f"Indistinguishable marker directions at node slot {slot}; "
+            "supply an explicit permutation."
+        )
+    return choices[winner].tolist()
+
+
 class CofLandscaperBuilder(pm.Builder):
-    """PORMAKE builder with post-build alignment of linker planes.
+    """PORMAKE builder with deterministic node assignments and linker planes.
 
     After normal framework assembly, linker building blocks are rotated about their
     connection axes so that their molecular planes are aligned consistently with
@@ -147,7 +256,10 @@ class CofLandscaperBuilder(pm.Builder):
     ) -> Framework:
         """Build a PORMAKE framework and apply linker-plane alignment.
 
-        The framework is first assembled with the standard PORMAKE builder. A
+        Three- and four-connected nodes use best-fit proper rotations. Fits
+        within 1e-12 dimensionless RMSD of the best are resolved by input
+        marker order clockwise from −a, viewed from +a × b. Explicit slot
+        permutations take precedence. PORMAKE then assembles the framework. A
         COF-Landscaper postprocessing step then aligns each explicit linker's
         best-fit plane using the real-atom order of its prepared fragment.
         Collinear linkers on the connection axis need no rotation.
@@ -162,9 +274,21 @@ class CofLandscaperBuilder(pm.Builder):
             Constructed framework after linker-plane alignment.
 
         Raises:
-            ValueError: A linker needs a roll but its plane, ordered triangle
+            ValueError: A node assignment or rotation is unresolved, or a
+                linker needs a roll but its plane, ordered triangle
                 or projected normal is numerically unresolved.
         """
+        assignments = dict(permutations or {})
+        for slot in topology.node_indices:
+            node = bbs[slot]
+            if node is None:
+                raise ValueError(
+                    f"Missing node building block at slot {slot}."
+                )
+            assignments[slot] = _node_permutation(
+                topology, slot, node, assignments.get(slot)
+            )
+
         # PORMAKE rotates copies of these blocks without reordering their atoms.
         triangles = {}
         for edge in topology.edge_indices:
@@ -174,7 +298,7 @@ class CofLandscaperBuilder(pm.Builder):
         framework = super().build(
             topology=topology,
             bbs=bbs,
-            permutations=permutations,
+            permutations=assignments,
             **kwargs,
         )
         self._post_align_linker_planes(framework, triangles)
