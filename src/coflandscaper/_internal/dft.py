@@ -12,17 +12,24 @@ workflow for benchmarking or calculations requiring an explicit DFT treatment.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import warnings
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
+from ase.atoms import Atoms
 from ase.data import atomic_numbers
+from ase.geometry import cellpar_to_cell
 
-if TYPE_CHECKING:
-    from ase.atoms import Atoms
+from .site_identity import (
+    SITE_ID,
+    read_sites,
+    site_label,
+    site_map,
+    write_sites,
+)
 
 HARTREE_TO_EV = 27.211386245988
 
@@ -104,9 +111,11 @@ def extract_atoms(lines: list[str]) -> list[tuple[int, float, float, float]]:
             xk = next(k for k in hdr if "_fract_x" in k)
             yk = next(k for k in hdr if "_fract_y" in k)
             zk = next(k for k in hdr if "_fract_z" in k)
-            lbl = next(
-                (k for k in hdr if "_type_symbol" in k or "_label" in k), None
-            )
+            lbl = hdr.get("_atom_site_type_symbol")
+            if lbl is None:
+                raise ValueError(
+                    "Missing _atom_site_type_symbol in CIF atom table."
+                )
 
             atoms: list[tuple[int, float, float, float]] = []
             while j < len(lines):
@@ -115,9 +124,12 @@ def extract_atoms(lines: list[str]) -> list[tuple[int, float, float, float]]:
                     break
                 parts = lines[j].split()
                 if len(parts) >= len(headers):
-                    lab = parts[hdr[lbl]] if lbl else "X"
-                    sym = guess_symbol(lab) or "X"
-                    Z = atomic_numbers.get(sym, -1)
+                    sym = parts[lbl]
+                    if sym not in atomic_numbers or sym == "X":
+                        raise ValueError(
+                            f"Invalid _atom_site_type_symbol: {sym}"
+                        )
+                    Z = atomic_numbers[sym]
                     x = float(re.sub(r"\([^)]*\)", "", parts[hdr[xk]]))
                     y = float(re.sub(r"\([^)]*\)", "", parts[hdr[yk]]))
                     z = float(re.sub(r"\([^)]*\)", "", parts[hdr[zk]]))
@@ -183,148 +195,209 @@ def parse_atom_lines(
     return symbols, raw_coords
 
 
+def _numbered_geometry(
+    rows: list[str], cell: np.ndarray, *, fractional: bool
+) -> Atoms:
+    """Read one complete P1 atom table keyed by CRYSTAL's printed serial."""
+    serials, symbols, coords = [], [], []
+    for row in rows:
+        fields = row.split()
+        if not fields or not fields[0].isdigit():
+            break
+        if fractional:
+            if len(fields) != 7 or fields[1] != "T":
+                raise ValueError(
+                    "Expected a complete P1 fractional atom table."
+                )
+        elif len(fields) != 6:
+            raise ValueError("Malformed CRYSTAL Cartesian atom table.")
+        symbol = fields[-4].capitalize()
+        if atomic_numbers.get(symbol) != int(fields[-5]):
+            raise ValueError(
+                "Inconsistent CRYSTAL atom symbol and atomic number."
+            )
+        symbols.append(symbol)
+        serials.append(int(fields[0]))
+        coords.append(list(map(float, fields[-3:])))
+    if not serials or sorted(serials) != list(range(1, len(serials) + 1)):
+        raise ValueError("Incomplete or duplicate CRYSTAL atomic indices.")
+    if (
+        cell.shape != (3, 3)
+        or not np.isfinite(coords).all()
+        or not np.isfinite(cell).all()
+        or np.linalg.det(cell) <= 0
+    ):
+        raise ValueError("Invalid CRYSTAL cell or atom coordinates.")
+    geometry = Atoms(symbols, cell=cell, pbc=True)
+    if fractional:
+        geometry.set_scaled_positions(coords)
+    else:
+        geometry.positions = coords
+    geometry.new_array("crystal_index", np.array(serials))
+    return geometry[np.argsort(serials)]
+
+
 def _parse_primary_structure(lines: list[str]) -> Atoms | None:
-    """Parse a structure using DIRECT LATTICE and PRIMITIVE CELL blocks.
-
-    Args:
-        lines: Text lines from a CRYSTAL output.
-
-    Returns:
-        ASE Atoms if parsing succeeds, otherwise None.
-    """
-    lat_idx = find_last_occurrence(lines, "DIRECT LATTICE")
-    prim_idx = find_last_occurrence(lines, "PRIMITIVE CELL")
-
-    if lat_idx == -1 and prim_idx == -1:
+    """Read a paired Cartesian lattice and primitive atom table of one geometry."""
+    lat = find_last_occurrence(
+        lines, "DIRECT LATTICE VECTORS CARTESIAN COMPONENTS"
+    )
+    atom = find_last_occurrence(
+        lines, "CARTESIAN COORDINATES - PRIMITIVE CELL"
+    )
+    if lat < 0 or atom < lat:
         return None
-
-    try:
-        cell = None
-        if lat_idx != -1:
-            v_start = lat_idx + 2
-            cell = [
-                list(map(float, lines[v_start].split())),
-                list(map(float, lines[v_start + 1].split())),
-                list(map(float, lines[v_start + 2].split())),
-            ]
-
-        symbols: list[str] = []
-        positions: list[list[float]] = []
-        if prim_idx != -1:
-            symbols, positions = parse_atom_lines(lines, prim_idx + 4)
-
-        if not symbols and cell is None:
-            return None
-
-        try:
-            from ase import Atoms
-        except Exception as exc:
-            raise ModuleNotFoundError(
-                "ase is required for CRYSTAL structure extraction. Install with: pip install ase"
-            ) from exc
-
-        return Atoms(
-            symbols=symbols,
-            cell=cell,
-            positions=positions,
-            pbc=(cell is not None),
-        )
-    except (ValueError, IndexError, KeyError):
-        return None
+    cell = np.array(
+        [list(map(float, s.split())) for s in lines[lat + 2 : lat + 5]]
+    )
+    return _numbered_geometry(lines[atom + 4 :], cell, fractional=False)
 
 
 def _parse_fallback_structure(lines: list[str]) -> Atoms | None:
-    """Parse a structure using LATTICE PARAMETERS and ATOM blocks.
-
-    Args:
-        lines: Text lines from a CRYSTAL output.
-
-    Returns:
-        ASE Atoms if parsing succeeds, otherwise None.
-    """
-    lat_header_sig = "LATTICE PARAMETERS (ANGSTROMS AND DEGREES)"
-    lat_idx = find_last_occurrence(lines, lat_header_sig)
-
-    if lat_idx == -1:
+    """Read the full indexed P1 fractional table and its own six cell parameters."""
+    lat = find_last_occurrence(
+        lines, "LATTICE PARAMETERS (ANGSTROMS AND DEGREES)"
+    )
+    if lat < 0:
         return None
-
-    try:
-        param_line_idx = -1
-        for i in range(lat_idx, min(lat_idx + 10, len(lines))):
-            if "ALPHA" in lines[i] and "BETA" in lines[i]:
-                param_line_idx = i + 1
-                break
-
-        if param_line_idx == -1 or param_line_idx >= len(lines):
-            return None
-
-        params = list(map(float, lines[param_line_idx].split()))
-        if len(params) != 6:
-            return None
-
-        try:
-            from ase.geometry import cellpar_to_cell
-        except Exception as exc:
-            raise ModuleNotFoundError(
-                "ase is required for CRYSTAL structure extraction. Install with: pip install ase"
-            ) from exc
-
-        cell = cellpar_to_cell(params)
-
-        atom_header_idx = -1
-        for i in range(param_line_idx, len(lines)):
-            if "ATOM" in lines[i] and "Z" in lines[i]:
-                atom_header_idx = i
-                break
-        if atom_header_idx == -1:
-            return None
-
-        header = lines[atom_header_idx]
-        x_is_frac = "/A" in header or "/a" in header
-        y_is_frac = "/B" in header or "/b" in header
-        z_is_frac = "/C" in header or "/c" in header
-
-        symbols, raw_coords = parse_atom_lines(lines, atom_header_idx + 2)
-        if not symbols:
-            return None
-
-        final_positions: list[list[float]] = []
-        cell_mat = np.array(cell, dtype=float)
-
-        for x, y, z in raw_coords:
-            if x_is_frac and y_is_frac and z_is_frac:
-                pos = np.dot([x, y, z], cell_mat)
-            elif (not x_is_frac) and (not y_is_frac) and (not z_is_frac):
-                pos = [x, y, z]
-            else:
-                frac_vec = [
-                    x if x_is_frac else 0.0,
-                    y if y_is_frac else 0.0,
-                    z if z_is_frac else 0.0,
-                ]
-                cart_vec = [
-                    x if not x_is_frac else 0.0,
-                    y if not y_is_frac else 0.0,
-                    z if not z_is_frac else 0.0,
-                ]
-                part_a = np.dot(frac_vec, cell_mat)
-                pos = [float(part_a[k] + cart_vec[k]) for k in range(3)]
-            final_positions.append(
-                [float(pos[0]), float(pos[1]), float(pos[2])]
-            )
-
-        try:
-            from ase import Atoms
-        except Exception as exc:
-            raise ModuleNotFoundError(
-                "ase is required for CRYSTAL structure extraction. Install with: pip install ase"
-            ) from exc
-
-        return Atoms(
-            symbols=symbols, positions=final_positions, cell=cell, pbc=True
+    table = next(
+        (
+            i
+            for i in range(lat + 1, len(lines))
+            if "ATOMS IN THE ASYMMETRIC UNIT" in lines[i]
+        ),
+        None,
+    )
+    if table is None:
+        return None
+    counts = re.search(
+        r"ASYMMETRIC UNIT\s+(\d+).*UNIT CELL:\s*(\d+)", lines[table]
+    )
+    if counts is None or counts[1] != counts[2]:
+        raise ValueError("Expected full P1 CRYSTAL geometry.")
+    if table + 1 >= len(lines) or not all(
+        tag in lines[table + 1] for tag in ("X/A", "Y/B", "Z/C")
+    ):
+        raise ValueError("Expected fractional 3D CRYSTAL coordinates.")
+    header = next(
+        (
+            i
+            for i in range(lat, table)
+            if "ALPHA" in lines[i] and "BETA" in lines[i]
+        ),
+        None,
+    )
+    if header is None or header + 1 >= table:
+        raise ValueError("Missing CRYSTAL lattice parameters.")
+    params = np.array(lines[header + 1].split(), float)
+    if params.shape != (6,) or not np.isfinite(params).all():
+        raise ValueError("Invalid CRYSTAL lattice parameters.")
+    geom = _numbered_geometry(
+        lines[table + 3 :], cellpar_to_cell(params), fractional=True
+    )
+    if len(geom) != int(counts[2]):
+        raise ValueError(
+            "Incomplete CRYSTAL atomic indices for the reported cell."
         )
-    except Exception:
-        return None
+    return geom
+
+
+def _job_title(parents: int, layers: int, geometry_lines: list[str]) -> str:
+    """Bind serial = parent * layers + layer + 1 to the exact submitted P1 geometry."""
+    digest = hashlib.sha256("\n".join(geometry_lines).encode()).hexdigest()[
+        :32
+    ]
+    return f"CLSTACK1 {parents} {layers} {digest}"
+
+
+def _extract_identified_geometry(lines: list[str], job: Path) -> Atoms:
+    """Authenticate the submitted input, initial numbered geometry and final serials."""
+    if not job.is_file():
+        raise ValueError(
+            f"Original CRYSTAL .d12 required to restore stacking identities: {job}"
+        )
+    source = job.read_text().splitlines()
+    title = source[0].strip() if source else ""
+    match = re.fullmatch(r"CLSTACK1 (\d+) (\d+) [0-9a-f]{32}", title)
+    if match is None:
+        raise ValueError(
+            "Missing verified stacking identities in the original CRYSTAL input."
+        )
+    parents, layers = map(int, match.groups())
+    count = parents * layers
+    if (
+        min(parents, layers) < 1
+        or len(source) < 6 + count
+        or source[1:4] != ["CRYSTAL", "0 0 0", "1"]
+        or int(source[5]) != count
+        or _job_title(parents, layers, source[1 : 6 + count]) != title
+    ):
+        raise ValueError(
+            "CRYSTAL output does not match the original indexed input."
+        )
+    ref = np.array([s.split() for s in source[6 : 6 + count]], float)
+    params = np.array(source[4].split(), float)
+    start = next(
+        (
+            i
+            for i, s in enumerate(lines)
+            if "ATOMS IN THE ASYMMETRIC UNIT" in s
+        ),
+        None,
+    )
+    end = find_last_occurrence(lines, "FINAL OPTIMIZED GEOMETRY")
+    if start is None or end <= start:
+        raise ValueError(
+            "Missing initial or final CRYSTAL geometry for verified correspondence."
+        )
+    if not any(s.strip() == title for s in lines[:start]):
+        raise ValueError(
+            "CRYSTAL output does not match the original indexed input."
+        )
+    initial = _parse_fallback_structure(lines[: start + 3 + count])
+    if (
+        initial is None
+        or len(initial) != count
+        or not np.array_equal(initial.numbers, ref[:, 0])
+        or not np.allclose(initial.cell.cellpar(), params, atol=1e-6, rtol=0)
+    ):
+        raise ValueError(
+            "Initial CRYSTAL cell or indexed species differ from input."
+        )
+    diff = initial.get_scaled_positions(wrap=False) - ref[:, 1:]
+    if not np.allclose(diff - np.rint(diff), 0, atol=1e-8, rtol=0):
+        raise ValueError(
+            "Initial CRYSTAL coordinates differ from input at the printed indices."
+        )
+    final = lines[end:]
+    atoms = _parse_primary_structure(final)
+    fractional = _parse_fallback_structure(final)
+    if atoms is None:
+        atoms = fractional
+    elif fractional is not None:
+        if not np.array_equal(
+            atoms.numbers, fractional.numbers
+        ) or not np.allclose(
+            atoms.cell.cellpar(), fractional.cell.cellpar(), atol=2e-6, rtol=0
+        ):
+            raise ValueError("Inconsistent final CRYSTAL geometry tables.")
+        diff = atoms.get_scaled_positions(
+            wrap=False
+        ) - fractional.get_scaled_positions(wrap=False)
+        if not np.allclose(diff - np.rint(diff), 0, atol=1e-7, rtol=0):
+            raise ValueError(
+                "Inconsistent indexed positions in final CRYSTAL geometry tables."
+            )
+    if atoms is None or not np.array_equal(atoms.numbers, initial.numbers):
+        raise ValueError(
+            "Missing or inconsistent final CRYSTAL indices or elements."
+        )
+    labels = [
+        site_label(s, i // layers, i % layers, parents, layers)
+        for i, s in enumerate(atoms.get_chemical_symbols())
+    ]
+    atoms.new_array(SITE_ID, np.array(labels))
+    return atoms
 
 
 def parse_z_L_from_stem(stem: str) -> tuple[float, float]:
@@ -379,29 +452,29 @@ class Crystal:
         Returns:
             Path to the generated `.d12` file.
         """
-        txt = cif_path.read_text(errors="ignore")
-        lines = txt.splitlines()
-        cell = parse_cell(txt)
-        atoms = extract_atoms(lines)
-
-        title = cif_path.stem
+        atoms = read_sites(cif_path, p1=True)
+        labels = atoms.arrays.get(SITE_ID)
+        if labels is not None:
+            index = site_map(labels, atoms.get_chemical_symbols())
+            atoms = atoms[index.ravel()]
         out_path = output_path or cif_path.with_suffix(".d12")
-
-        out: list[str] = []
-        out.append(title)
-        out.append("CRYSTAL")
-        out.append("0 0 0")
-        out.append("1")  # P1 symmetry
-        out.append(
-            f"{cell['a']:.6f} {cell['b']:.6f} {cell['c']:.6f} "
-            f"{cell['alpha']:.6f} {cell['beta']:.6f} {cell['gamma']:.6f}"
+        out = [
+            "CRYSTAL",
+            "0 0 0",
+            "1",
+            " ".join(f"{x:.6f}" for x in atoms.cell.cellpar()),
+            str(len(atoms)),
+        ]
+        for z, (x, y, fz) in zip(
+            atoms.numbers, atoms.get_scaled_positions(wrap=False), strict=True
+        ):
+            out.append(f"{z} {x:.9f} {y:.9f} {fz:.9f}")
+        title = (
+            _job_title(index.shape[0], index.shape[1], out)
+            if labels is not None
+            else cif_path.stem
         )
-        out.append(str(len(atoms)))
-        for Z, x, y, z in atoms:
-            if Z < 0:
-                out.append(f"0 {x:.9f} {y:.9f} {z:.9f}")
-            else:
-                out.append(f"{Z} {x:.9f} {y:.9f} {z:.9f}")
+        out.insert(0, title)
         if self._post_block.strip():
             out.append(self._post_block.strip())
 
@@ -439,6 +512,10 @@ class Crystal:
                 subdir.mkdir(parents=True, exist_ok=True)
                 target = subdir / (cif.stem + ".d12")
                 self._convert_one(cif, output_path=target)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid CRYSTAL input {cif}: {exc}"
+                ) from exc
             except Exception as exc:
                 warnings.warn(
                     f"CRYSTAL conversion failed for {cif}: {exc}", stacklevel=2
@@ -1070,7 +1147,8 @@ END"""
     ) -> list[Path]:
         """Extract optimized structures from CRYSTAL output files.
 
-        The final structure is reconstructed from the last available CRYSTAL geometry
+        The original identified .d12 and matching initial and final numbered
+        P1 geometry tables are required. The final structure is reconstructed from the CRYSTAL geometry
         information and written as a CIF file. A secondary parser is used when the
         primary ``DIRECT LATTICE`` / ``PRIMITIVE CELL`` representation is unavailable.
 
@@ -1085,8 +1163,8 @@ END"""
         Raises:
             FileNotFoundError: If the input folder is missing or contains no valid
                 CRYSTAL output files.
-            RuntimeError: If the final optimized structure cannot be reconstructed from
-                a CRYSTAL output.
+            ValueError: If the submitted geometry, atom indices, or their stacking
+                identities cannot be verified against the output.
         """
         input_path = Path(input_folder)
         if not input_path.exists():
@@ -1107,30 +1185,19 @@ END"""
                 f"No valid .out files found in: {input_path.resolve()} (expected system_name.out)"
             )
 
-        try:
-            from ase.io import write
-        except Exception as exc:
-            raise ModuleNotFoundError(
-                "ase is required for CRYSTAL structure extraction. Install with: pip install ase"
-            ) from exc
-
         outputs: list[Path] = []
         for out_path in out_files:
             text = out_path.read_text(errors="ignore")
             lines = text.splitlines()
-            structure = _parse_primary_structure(lines)
-            if structure is None:
-                structure = _parse_fallback_structure(lines)
-            if structure is None:
-                raise RuntimeError(
-                    f"Could not parse structure from: {out_path}"
-                )
+            structure = _extract_identified_geometry(
+                lines, out_path.with_suffix(".d12")
+            )
 
             out_dir = Path(output_folder) if output_folder else out_path.parent
             out_dir.mkdir(parents=True, exist_ok=True)
 
             out_cif = out_dir / f"{out_path.stem}.cif"
-            write(str(out_cif), structure)
+            write_sites(out_cif, structure)
             outputs.append(out_cif)
 
         return outputs

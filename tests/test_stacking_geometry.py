@@ -11,6 +11,8 @@ from coflandscaper._internal.ild_ils_matrix import (
     _slip_lengths,
     _stack_layer,
 )
+from coflandscaper._internal.site_identity import read_sites
+from coflandscaper._internal.stacking_descriptors import stacking_metrics
 
 # Corrugated, chemically labelled sites. The first pair crosses a basal edge.
 BASAL = np.array([[8.0, 0.0, 0.0], [2.0, 7.0, 0.0]])
@@ -72,12 +74,13 @@ def test_intact_layer_in_standard_frame(
                 assert out.site_properties["serial"] == [
                     i for i in range(4) for _ in range(copies)
                 ]
-                labels = (
-                    [f"{name}_{k}" for name in IDS for k in (1, 2)]
-                    if copies == 2
-                    else IDS
-                )
+                labels = [
+                    f"{e}CL{i}L{k}P4N{copies}"
+                    for i, e in enumerate(ELEMENTS)
+                    for k in range(copies)
+                ]
                 assert out.labels == labels
+                assert out.site_properties["cof_site_id"] == labels
                 frac = out.frac_coords
                 for k in range(copies):
                     expected = SITES + [0, 0, h / 2] + k * expected_step
@@ -141,6 +144,21 @@ def test_aa_and_exact_ab_on_disk(
                 target / mode / f"sheet_z35_L{tag:03d}_{mode}.cif",
                 frac_tolerance=0,
             )
+            metrics = stacking_metrics(
+                read_sites(
+                    target / mode / f"sheet_z35_L{tag:03d}_{mode}.cif",
+                    required=True,
+                )
+            )
+            # Independent exhaustive image check on this small synthetic lattice.
+            shift = endpoint if tag else np.zeros(3)
+            shortest = min(
+                np.linalg.norm(shift - i * BASAL[0] - j * BASAL[1])
+                for i in range(-2, 3)
+                for j in range(-2, 3)
+            )
+            assert metrics["ILD"] == pytest.approx(3.5, abs=1e-7)
+            assert metrics["ILS"] == pytest.approx(shortest, abs=1e-7)
             a, b, c = output.lattice.matrix
             # Work in the physical basis after deserialisation (typically c || laboratory z).
             n = np.cross(a, b)

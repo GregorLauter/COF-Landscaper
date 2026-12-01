@@ -36,6 +36,13 @@ from .ild_ils_utils import (
     _z_tag,
     list_cifs,
 )
+from .site_identity import (
+    SITE_ID,
+    read_structure_sites,
+    site_label,
+    site_map,
+    write_structure_sites,
+)
 
 
 def _same_matrix_cif(existing: Path, generated: Path) -> bool:
@@ -146,9 +153,21 @@ def _prepare_layer(structure: Structure) -> Structure:
 def _read_layer(path: str) -> Structure:
     """Read the prepared CIF without snapping near-special fractional sites."""
     try:
-        structure = Structure.from_file(path, frac_tolerance=0)
+        structure = read_structure_sites(path, p1=True)
     except (np.linalg.LinAlgError, ZeroDivisionError) as exc:
         raise ValueError(f"Invalid single-layer CIF lattice: {path}") from exc
+    if SITE_ID in structure.site_properties:
+        rows = site_map(
+            structure.site_properties[SITE_ID],
+            [s.specie.symbol for s in structure],
+        )
+        if rows.shape[1] != 1:
+            raise ValueError(
+                "Stacking matrix input must contain a single layer."
+            )
+        structure = Structure.from_sites(
+            [structure[row] for row in rows[:, 0]]
+        )
     return _prepare_layer(structure)
 
 
@@ -172,7 +191,6 @@ def _stack_layer(
     step = slip * direction + [0, 0, height]
     a, b, _ = layer.lattice.matrix
     species = layer.species_and_occu
-    labels = layer.labels
     properties = layer.site_properties
     repeat = step
     if mode == "serr":
@@ -180,12 +198,18 @@ def _stack_layer(
         # Match the existing supercell order: both copies of each input site.
         coords = np.stack((coords, coords + step), axis=1).reshape(-1, 3)
         species = [sp for sp in species for _ in range(2)]
-        labels = [label for label in labels for _ in range(2)]
         properties = {
             key: [v for v in values for _ in range(2)]
             for key, values in properties.items()
         }
-    stack = Structure(
+    copies = 2 if mode == "serr" else 1
+    labels = [
+        site_label(site.specie.symbol, parent, copy, len(layer), copies)
+        for parent, site in enumerate(layer)
+        for copy in range(copies)
+    ]
+    properties[SITE_ID] = labels
+    return Structure(
         [a, b, repeat],
         species,
         coords,
@@ -194,9 +218,6 @@ def _stack_layer(
         labels=labels,
         site_properties=properties,
     )
-    if mode == "serr":
-        stack.relabel_sites(ignore_uniq=True)
-    return stack
 
 
 def _slip_scan(
@@ -272,8 +293,8 @@ def _write_slip_folder(
             prefix, suffix = f"{base}_{mode[:3]}", ""
         for slip in lengths:
             stack = _stack_layer(layer, layer.lattice.c, slip, direction, mode)
-            CifWriter(stack).write_file(
-                target / f"{prefix}_L{_slug(slip)}{suffix}.cif"
+            write_structure_sites(
+                target / f"{prefix}_L{_slug(slip)}{suffix}.cif", stack
             )
 
 
@@ -690,7 +711,7 @@ class CreateMatrix:
                         stack = _stack_layer(
                             layer, height, slip, direction, tag
                         )
-                        CifWriter(stack).write_file(pending / name)
+                        write_structure_sites(pending / name, stack)
 
             # Preflight both modes before publishing any files.
             for tag in modes:

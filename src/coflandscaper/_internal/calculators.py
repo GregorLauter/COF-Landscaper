@@ -23,6 +23,7 @@ from ase.io import read
 from ase.optimize import LBFGS
 
 from .mace import _default_mace
+from .site_identity import read_sites, write_sites
 
 if TYPE_CHECKING:
     from ase.atoms import Atoms
@@ -382,6 +383,8 @@ class GeometryOpt:
         None.
     """
 
+    _require_p1 = True
+
     def __init__(
         self,
         *,
@@ -455,7 +458,10 @@ class GeometryOpt:
         """
         if fixed_cell and preopt_topo is not None:
             raise ValueError("fixed_cell and preopt_topo cannot be combined")
-        atoms = cast("Atoms", read(input_path))
+        atoms = read_sites(
+            input_path,
+            p1=self._require_p1 and Path(input_path).suffix.lower() == ".cif",
+        )
         if preopt_topo is not None:
             _prepare_preopt_cell(atoms, preopt_topo)
         self._apply_constraints(atoms)
@@ -488,7 +494,7 @@ class GeometryOpt:
             raise PropertyNotImplementedError(
                 f"{operation} requires {', '.join(required)} from {type(self.calc).__name__}: {exc}"
             ) from exc
-        atoms.write(output_path)
+        write_sites(output_path, atoms)
         if not converged:
             stage = (
                 f"Single-layer preoptimisation of {preopt_name}"
@@ -948,6 +954,8 @@ class GeometryOpt:
 
 class GeometryOpt3D(GeometryOpt):
     """Relax a periodic framework's atoms and full unit cell with ASE LBFGS."""
+
+    _require_p1 = False
 
     def __init__(
         self,

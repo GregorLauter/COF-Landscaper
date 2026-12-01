@@ -3,14 +3,13 @@ import hashlib
 import importlib
 import warnings
 from pathlib import Path
-from typing import cast
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
 from ase import Atoms
-from ase.io import read, write
+from ase.io import write
 from matplotlib.figure import Figure
 
 import coflandscaper as cl
@@ -898,7 +897,14 @@ def test_generate_scaled_cif_scales_in_plane_vectors(
     original = Atoms(
         "C", positions=[[1.0, 2.0, 3.0]], cell=[10.0, 20.0, 30.0], pbc=True
     )
-    write(source_path, original)
+    from coflandscaper._internal.site_identity import (
+        SITE_ID,
+        read_sites,
+        write_sites,
+    )
+
+    original.new_array(SITE_ID, np.array(["CCL0L0P1N1"]))
+    write_sites(source_path, original)
     pxrd = cl.PXRD()
     pxrd._peak_workflow = (tmp_path / "cof-a", "opt", False)
     pxrd._peak_data_by_structure = {
@@ -919,7 +925,8 @@ def test_generate_scaled_cif_scales_in_plane_vectors(
         output = Path(
             pxrd.generate_scaled_cif("cof-a", "serr")["original_structure"]
         )
-    scaled = cast("Atoms", read(output))
+    scaled = read_sites(output, required=True)
+    assert scaled.arrays[SITE_ID].tolist() == ["CCL0L0P1N1"]
     assert output == Path(
         "cof-a/6_cof-a_scaling/scaling/serr/original_structure_1.0237.cif"
     )

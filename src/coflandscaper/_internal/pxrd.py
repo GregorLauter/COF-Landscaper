@@ -19,18 +19,19 @@ from itertools import batched
 from numbers import Integral
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from ase.io import read, write
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from pymatgen.analysis.diffraction.xrd import XRDCalculator
 from pymatgen.core import Structure
 from scipy.optimize import curve_fit
+
+from .site_identity import read_sites, write_sites
 
 if TYPE_CHECKING:
     from ase.atoms import Atoms
@@ -1597,7 +1598,7 @@ class PXRD:
                 final_scale_factor = self._median_scale_factor(
                     scaling_peak_data
                 )
-                atoms = cast("Atoms", read(source_path))
+                atoms = read_sites(source_path, p1=True)
                 cell = atoms.cell.array.copy()
                 cell[0] *= final_scale_factor
                 cell[1] *= final_scale_factor
@@ -1639,7 +1640,7 @@ class PXRD:
                 ] = str(output_path)
         for output_path, atoms in pending.items():
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            write(output_path, atoms)
+            write_sites(output_path, atoms)
         return outputs
 
     def plot_sim(

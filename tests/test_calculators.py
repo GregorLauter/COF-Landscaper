@@ -22,6 +22,7 @@ GeometryOpt = cl.GeometryOpt
 
 class _DummyAtoms:
     def __init__(self, energy: float = 0.0) -> None:
+        self.arrays: dict = {}
         self._energy = energy
         self.calc = None
         self.written_to: str | None = None
@@ -93,7 +94,9 @@ def test_optimize_cof_respects_max_steps_and_warns_when_not_converged(
             _DummyLBFGS.last_steps = steps
             return False
 
-    monkeypatch.setattr(calc_mod, "read", lambda _p: dummy_atoms)
+    monkeypatch.setattr(
+        calc_mod, "read_sites", lambda _p, **_kwargs: dummy_atoms
+    )
     monkeypatch.setattr(calc_mod, "FrechetCellFilter", lambda atoms: atoms)
     monkeypatch.setattr(calc_mod, "LBFGS", _DummyLBFGS)
 
@@ -355,7 +358,7 @@ def test_optimize_cof_uses_full_cell_filter(
         seen["filter_called"] = True
         return object()
 
-    monkeypatch.setattr(calc_mod, "read", lambda _path: atoms)
+    monkeypatch.setattr(calc_mod, "read_sites", lambda _path, **_kwargs: atoms)
     monkeypatch.setattr(calc_mod, "FrechetCellFilter", fake_filter)
     monkeypatch.setattr(calc_mod, "LBFGS", _DummyOptimizer)
     opt = GeometryOpt(fix_z=False, calculator=EMT())
@@ -382,7 +385,7 @@ def test_run_fixed_uses_atoms_directly(
     def fail_filter(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("fixed mode must not create a cell filter")
 
-    monkeypatch.setattr(calc_mod, "read", lambda _path: atoms)
+    monkeypatch.setattr(calc_mod, "read_sites", lambda _path, **_kwargs: atoms)
     monkeypatch.setattr(calc_mod, "FrechetCellFilter", fail_filter)
     monkeypatch.setattr(calc_mod, "LBFGS", _DummyOptimizer)
     input_dir = tmp_path / "cof-a" / "6_cof-a_scaling" / "scaling" / "serr"
@@ -611,7 +614,9 @@ def test_default_preopt_relaxes_angles_and_height(
 ) -> None:
     """The cell remains free to shear and change height with fix_z on."""
     original = preopt_atoms.cell.copy()
-    monkeypatch.setattr(calc_mod, "read", lambda _path: preopt_atoms)
+    monkeypatch.setattr(
+        calc_mod, "read_sites", lambda _path, **_kwargs: preopt_atoms
+    )
 
     def apply_strain(optimizer, fmax: float, steps: int) -> bool:
         assert (fmax, steps) == (0.03, 2000)
@@ -725,10 +730,10 @@ def test_preopt_failures_preserve_optimizer_state(
     with pytest.raises(ValueError, match="nondegenerate cell"):
         calc_mod._prepare_preopt_cell(preopt_atoms, "hcb")
 
-    def fail_read(_path: str) -> None:
+    def fail_read(_path: str, **_kwargs) -> None:
         raise RuntimeError("input read failed")
 
-    monkeypatch.setattr(calc_mod, "read", fail_read)
+    monkeypatch.setattr(calc_mod, "read_sites", fail_read)
     with pytest.raises(RuntimeError, match="input read failed"):
         opt.run_preopt("cof", fix_z=True, topo="hcb")
     assert opt._fix_z is False
@@ -788,7 +793,7 @@ def test_geometry_opt3d_relaxes_atoms_and_full_cell(
             atoms.set_cell([10, 11, 13])
             return True
 
-    monkeypatch.setattr(module, "read", lambda _path: atoms)
+    monkeypatch.setattr(module, "read_sites", lambda _path, **_kwargs: atoms)
     monkeypatch.setattr(module, "FrechetCellFilter", fake_filter)
     monkeypatch.setattr(module, "LBFGS", FakeOptimizer)
     converged = cl.GeometryOpt3D(fmax=0.02, max_steps=7, calculator=EMT()).run(
@@ -956,3 +961,47 @@ def test_partial_sp_and_stale_optimisation(
     with pytest.raises(ValueError, match="stale CIFs"):
         GeometryOpt(calculator=EMT()).process_cifs(str(folder), str(out))
     assert stale.read_text() == "previous run"
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_opt_preserves_same_element_lineage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, fixed: bool
+) -> None:
+    from coflandscaper._internal.site_identity import (
+        SITE_ID,
+        read_sites,
+        write_sites,
+    )
+
+    atoms = Atoms(
+        "C4",
+        cell=[10, 11, 8],
+        pbc=True,
+        scaled_positions=[
+            [0.2, 0.3, 0.21],
+            [0.3, 0.4, 0.71],
+            [0.6, 0.7, 0.23],
+            [0.7, 0.8, 0.73],
+        ],
+    )
+    labels = ["CCL0L0P2N2", "CCL0L1P2N2", "CCL1L0P2N2", "CCL1L1P2N2"]
+    atoms.new_array(SITE_ID, np.array(labels))
+    original = atoms[[2, 0, 3, 1]]
+    source = tmp_path / "input.cif"
+    output = tmp_path / "result.cif"
+    write_sites(source, original)
+
+    def update(optimizer, **_kwargs):
+        target = optimizer.atoms if fixed else optimizer.atoms.atoms
+        target.positions[1, 2] += 0.25
+        return True
+
+    monkeypatch.setattr(calc_mod.LBFGS, "run", update)
+    assert GeometryOpt(calculator=EMT())._optimize_cof(
+        str(source), str(output), fixed_cell=fixed
+    )
+    result = read_sites(output, required=True)
+    assert result.arrays[SITE_ID].tolist() == original.arrays[SITE_ID].tolist()
+    assert result.positions[1, 2] == pytest.approx(
+        original.positions[1, 2] + 0.25
+    )

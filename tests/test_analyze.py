@@ -52,12 +52,14 @@ def test_run_writes_expected_csv_schema_for_both_modes(
     analyzer = AnalyzeStacking()
 
     def fake_collect(_folder: Path) -> list[str]:
-        return [str(tmp_path / "mock-a.cif")]
+        return [str(tmp_path / _folder.name / "mock-a.cif")]
 
-    def fake_metrics(
-        _input_file: str, selected_mode: str
-    ) -> tuple[float, float]:
-        return (1.234, 0.0) if selected_mode == "serr" else (3.456, 4.567)
+    def fake_metrics(input_file: str) -> dict[str, float]:
+        return (
+            {"ILD": 1.234, "ILS": 0.0}
+            if Path(input_file).parent.name == "serr"
+            else {"ILD": 3.456, "ILS": 4.567}
+        )
 
     def fake_energy_map(**_kwargs):
         return {
@@ -93,7 +95,8 @@ def test_run_writes_expected_csv_schema_for_both_modes(
         reader = csv.DictReader(handle)
         rows = list(reader)
 
-    assert reader.fieldnames == [
+    assert reader.fieldnames is not None
+    assert reader.fieldnames[:6] == [
         "Stacking",
         "filename",
         "ILD",
@@ -135,7 +138,9 @@ def test_run_dft_mode_uses_dft_folder_and_filename(
 
     monkeypatch.setattr(analyzer, "_collect_cifs", fake_collect)
     monkeypatch.setattr(
-        analyzer, "_compute_metrics", lambda *_args, **_kwargs: (1.0, 2.0)
+        analyzer,
+        "_compute_metrics",
+        lambda *_args, **_kwargs: {"ILD": 1.0, "ILS": 2.0},
     )
     monkeypatch.setattr(analyzer, "_load_energy_map", lambda **_kwargs: {})
 
@@ -164,12 +169,10 @@ def test_run_merges_with_existing_final_structures_csv(
             return [str(tmp_path / "serr_new.cif")]
         return [str(tmp_path / "incl_keep.cif")]
 
-    def fake_metrics(
-        input_file: str, _selected_mode: str
-    ) -> tuple[float, float]:
+    def fake_metrics(input_file: str) -> dict[str, float]:
         if input_file.endswith("serr_new.cif"):
-            return (3.3, 0.7)
-        return (4.4, 1.1)
+            return {"ILD": 3.3, "ILS": 0.7}
+        return {"ILD": 4.4, "ILS": 1.1}
 
     monkeypatch.setattr(analyzer, "_collect_cifs", fake_collect)
     monkeypatch.setattr(analyzer, "_compute_metrics", fake_metrics)
@@ -179,9 +182,9 @@ def test_run_merges_with_existing_final_structures_csv(
     out_dir.mkdir(parents=True)
     output_csv = out_dir / "final_structures.csv"
     output_csv.write_text(
-        "Stacking,filename,ILD,ILS,energy_eV_per_layer,energy_rel_eV_per_layer\n"
-        "serr,serr_old.cif,1.0,2.0,-10.0,0.0\n"
-        "incl,incl_keep.cif,5.0,6.0,-9.0,1.0\n",
+        "Stacking,filename,ILD,ILS,energy_eV_per_layer,energy_rel_eV_per_layer,layers\n"
+        "serr,serr_old.cif,1.0,2.0,-10.0,0.0,2\n"
+        "incl,incl_keep.cif,5.0,6.0,-9.0,1.0,1\n",
         encoding="utf-8",
     )
 
@@ -230,7 +233,7 @@ def test_analyze_source_routing(
 
     monkeypatch.setattr(analyzer, "_collect_cifs", fake_collect)
     monkeypatch.setattr(
-        analyzer, "_compute_metrics", lambda *_args: (1.0, 2.0)
+        analyzer, "_compute_metrics", lambda *_args: {"ILD": 1.0, "ILS": 2.0}
     )
     monkeypatch.setattr(analyzer, "_load_energy_map", lambda **_kwargs: {})
     monkeypatch.chdir(tmp_path)
@@ -259,7 +262,7 @@ def test_analyze_explicit_paths_override_source(
         fake_collect,
     )
     monkeypatch.setattr(
-        analyzer, "_compute_metrics", lambda *_args: (1.0, 2.0)
+        analyzer, "_compute_metrics", lambda *_args: {"ILD": 1.0, "ILS": 2.0}
     )
     monkeypatch.setattr(analyzer, "_load_energy_map", lambda **_kwargs: {})
     analyzer.run(

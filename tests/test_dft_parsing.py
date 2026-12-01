@@ -52,11 +52,12 @@ def test_extract_atoms_reads_fractional_loop_block() -> None:
         "data_test",
         "loop_",
         "_atom_site_label",
+        "_atom_site_type_symbol",
         "_atom_site_fract_x",
         "_atom_site_fract_y",
         "_atom_site_fract_z",
-        "C1 0.1 0.2 0.3",
-        "N2 0.4 0.5 0.6",
+        "C11L0 C 0.1 0.2 0.3",
+        "N2 N 0.4 0.5 0.6",
         "",
     ]
     atoms = cl.extract_atoms(lines)

@@ -12,24 +12,25 @@ postoptimization stage are supported.
 from __future__ import annotations
 
 import csv
-import math
 import os
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 
 import numpy as np
 import pandas as pd
 from pymatgen.core import Structure
-from pymatgen.io.cif import CifWriter
 
-from .ild_ils_utils import (
-    _calculate_ild,
-    list_cifs,
-    parse_xyz_from_atom_line,
-    pick_lower_left_pair_from_lines,
+from .ild_ils_utils import list_cifs
+from .site_identity import (
+    identified_supercell,
+    read_sites,
+    read_structure_sites,
+    write_structure_sites,
 )
-from .utilities import _in_notebook, read_cif_atom_lines
+from .stacking_descriptors import DETAIL_FIELDS, stacking_metrics
+from .utilities import _in_notebook
 
 
 class Supercell:
@@ -59,9 +60,9 @@ class Supercell:
             base = os.path.splitext(os.path.basename(input_file))[0]
             outname = f"{base}_supercell_{supercell_size[0]}x{supercell_size[1]}x{supercell_size[2]}.cif"
             outpath = os.path.join(output_folder, outname)
-            struct = Structure.from_file(input_file)
-            supercell = struct * supercell_size
-            CifWriter(supercell).write_file(outpath, mode="wt")
+            struct = read_structure_sites(input_file)
+            supercell = identified_supercell(struct, supercell_size)
+            write_structure_sites(outpath, supercell)
 
 
 class AnalyzeStacking:
@@ -70,7 +71,7 @@ class AnalyzeStacking:
     ``AnalyzeStacking`` evaluates the stacking geometry of serrated and inclined
     COF structures after geometry optimization. For each structure, the interlayer
     distance (ILD) and interlayer slipping (ILS) are calculated using the
-    mode-specific geometrical definitions used throughout COF-Landscaper.
+    physical normal gaps and shortest basal registry shifts.
 
     For ``source="opt"``, structures are read from the normal optimization stage
     and results are written under ``{cof_name}/5_{cof_name}_analysis``.
@@ -90,6 +91,7 @@ class AnalyzeStacking:
         "ILS",
         "energy_eV_per_layer",
         "energy_rel_eV_per_layer",
+        *DETAIL_FIELDS,
     ]
 
     def _collect_cifs(self, folder: Path) -> list[str]:
@@ -123,76 +125,6 @@ class AnalyzeStacking:
             raise FileNotFoundError(f"No .cif files found in: {folder}")
         return files
 
-    def _ils_registry(self, input_file: str) -> float:
-        """Compute registry-based in-plane slip from lower/upper atom offset.
-
-        Args:
-            input_file: CIF file path.
-
-        Returns:
-            Interlayer slipping length in Angstrom.
-
-        Raises:
-            ValueError: If atom lines cannot be parsed from CIF text.
-        """
-        struct = Structure.from_file(input_file)
-
-        atom_lines = read_cif_atom_lines(input_file)
-
-        _, (_lower_line, upper_line), (xl, yl, _), _ = (
-            pick_lower_left_pair_from_lines(atom_lines)
-        )
-        xu, yu, _ = cast(
-            "tuple[float, float, float]", parse_xyz_from_atom_line(upper_line)
-        )
-
-        # Use minimum-image deltas in fractional space so shifts across
-        # periodic boundaries remain small (e.g., -0.08 instead of 0.92).
-        dxu = ((xu - xl + 0.5) % 1.0) - 0.5
-        dyu = ((yu - yl + 0.5) % 1.0) - 0.5
-
-        a_vec, b_vec, _ = struct.lattice.matrix
-        a_xy = np.array([a_vec[0], a_vec[1]])
-        b_xy = np.array([b_vec[0], b_vec[1]])
-
-        slip_vec_xy = dxu * a_xy + dyu * b_xy
-        return float(np.linalg.norm(slip_vec_xy))
-
-    def _ils_tilt(self, input_file: str) -> float:
-        """Compute in-plane slip from projected c-vector components.
-
-        Args:
-            input_file: CIF file path.
-
-        Returns:
-            Interlayer slipping length in Angstrom.
-        """
-        struct = Structure.from_file(input_file)
-        lat = struct.lattice
-        _, _, c = lat.abc
-        alpha_deg, beta_deg, gamma_deg = lat.angles
-        ar = math.radians(alpha_deg)
-        br = math.radians(beta_deg)
-        gr = math.radians(gamma_deg)
-
-        cx = c * math.cos(br)
-        cy = c * (math.cos(ar) - math.cos(br) * math.cos(gr)) / math.sin(gr)
-        return math.sqrt(cx**2 + cy**2)
-
-    def _calc_ild(self, input_file: str, *, divide_by_two: bool) -> float:
-        """Compute ILD from lattice geometry with optional bilayer scaling.
-
-        Args:
-            input_file: CIF file path.
-            divide_by_two: If `True`, return half ILD (used for serrated bilayers).
-
-        Returns:
-            Interlayer distance in Angstrom.
-        """
-        struct = Structure.from_file(input_file)
-        ild = _calculate_ild(struct.lattice)
-        return ild / 2.0 if divide_by_two else ild
-
     def _resolve_modes(self, mode: str) -> list[str]:
         """Normalize mode selector into concrete mode tags.
 
@@ -211,26 +143,18 @@ class AnalyzeStacking:
             raise ValueError("mode must be 'incl', 'serr', or 'both'.")
         return ["serr", "incl"] if mode_lower == "both" else [mode_lower]
 
-    def _compute_metrics(
-        self, input_file: str, selected_mode: str
-    ) -> tuple[float, float]:
-        """Compute `(ILD, ILS)` metrics for one structure and mode.
-
-        Args:
-            input_file: CIF file path.
-            selected_mode: Mode tag (`"serr"` or `"incl"`).
-
-        Returns:
-            Tuple `(ild, ils)` in Angstrom.
-        """
-        ild = self._calc_ild(input_file, divide_by_two=selected_mode == "serr")
-        if selected_mode == "serr":
-            slip_registry = self._ils_registry(input_file)
-            slip_tilt = self._ils_tilt(input_file)
-            ils = slip_registry + (slip_tilt / 2.0)
-        else:
-            ils = self._ils_tilt(input_file)
-        return float(ild), float(ils)
+    def _compute_metrics(self, input_file: str) -> dict[str, float | str]:
+        """Measure the identified structure independently of its starting mode."""
+        metrics = stacking_metrics(read_sites(input_file, required=True))
+        if (
+            "near-boundary" in str(metrics["physical_image_status"])
+            or metrics["internal_image_status"] == "near-boundary"
+        ):
+            warnings.warn(
+                f"{input_file}: near-boundary stacking image; the signed vector is sensitive to CIF rounding.",
+                stacklevel=2,
+            )
+        return metrics
 
     def _load_energy_map(
         self,
@@ -303,6 +227,10 @@ class AnalyzeStacking:
                     mode = str(row.get("Stacking", ""))
                     if mode in modes_to_replace:
                         continue
+                    if not row.get("layers"):
+                        raise ValueError(
+                            "Cannot merge historical stacking descriptors. Reanalyse both modes from identified CIFs or choose a new output folder."
+                        )
                     preserved.append(
                         {
                             field: row.get(field, "")
@@ -331,7 +259,7 @@ class AnalyzeStacking:
     ) -> pd.DataFrame:
         """Analyze ILD/ILS values for selected optimized COF structures.
 
-        The method calculates mode-specific interlayer distance (ILD) and interlayer
+        The method calculates mean normal interlayer distance (ILD) and shortest interlayer
         slipping (ILS) values for each structure and writes the results to a
         consolidated ``final_structures.csv`` file. When matching optimization-energy
         data are available, absolute and relative per-layer energies are included.
@@ -367,7 +295,8 @@ class AnalyzeStacking:
         Returns:
             Display table with stacking mode, filename, and ILD and ILS formatted
             as strings to two decimal places (Å). The CSV retains full precision
-            and the per-layer energy columns.
+            and the per-layer energy columns, individual interfaces, stored-cell
+            decomposition, translation residuals and periodic-image status.
 
         Raises:
             ValueError: If ``mode`` or ``source`` is invalid.
@@ -408,7 +337,8 @@ class AnalyzeStacking:
                 print(f"{label}:")
                 print(" ILD (Å)  ILS (Å)  Erel (eV)")
             for input_file in files:
-                ild, ils = self._compute_metrics(input_file, selected_mode)
+                metrics = self._compute_metrics(input_file)
+                ild, ils = float(metrics["ILD"]), float(metrics["ILS"])
                 structure_name = os.path.splitext(
                     os.path.basename(input_file)
                 )[0]
@@ -426,8 +356,7 @@ class AnalyzeStacking:
                     {
                         "Stacking": selected_mode,
                         "filename": os.path.basename(input_file),
-                        "ILD": float(ild),
-                        "ILS": float(ils),
+                        **metrics,
                         "energy_eV_per_layer": energy_abs,
                         "energy_rel_eV_per_layer": energy_rel,
                     }
@@ -721,7 +650,8 @@ class VisualizeCOF:
                 else supercell_size_incl
             )
             for input_file in files:
-                ild, ils = analyzer._compute_metrics(input_file, selected_mode)
+                metrics = analyzer._compute_metrics(input_file)
+                ild, ils = float(metrics["ILD"]), float(metrics["ILS"])
 
                 name = os.path.basename(input_file)
                 print(
@@ -782,12 +712,14 @@ class VisualizeCOF:
         if not files:
             raise FileNotFoundError(f"No .cif files found in: {folder}")
 
-        analyzer = AnalyzeStacking()
         views = []
 
         for file_path in files:
             input_file = str(file_path)
-            ild, ils = analyzer._compute_metrics(input_file, "incl")
+            metrics = stacking_metrics(
+                read_sites(input_file, p1=True), single_layer=True
+            )
+            ild, ils = float(metrics["ILD"]), float(metrics["ILS"])
             print(
                 f"Single layer | {file_path.name}: ILD = {ild:.2f} Å, ILS = {ils:.2f} Å"
             )
