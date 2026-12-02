@@ -354,6 +354,10 @@ def _topology_shift(
 
 def _validate_slip_path(topo: str, slip_path: str | None) -> str:
     """Resolve the topology default and validate explicit path choices."""
+    if topo not in {"hcb", "sql", "sql_ab", "hcb_ab", "kgm"}:
+        raise ValueError(
+            "topo must be 'hcb', 'sql', 'sql_ab', 'hcb_ab', or 'kgm'."
+        )
     if slip_path is None:
         return "(a+b)/2" if topo == "sql" else "a/2"
     if slip_path not in {"a/2", "b/2", "(a+b)/2"}:
@@ -381,17 +385,16 @@ def default_shift_from_cif(
         ``sql`` and ``a/2`` for ``sql_ab``.
         In the binary square cell, ``(a+b)/2`` places A over B across a net edge.
 
-        For ``hcb`` and ``kgm``, the shift corresponds to the symmetry-equivalent
-        fractional lattice vector ``(a + 2b) / 3``. Its length and angle are
-        calculated in the basal plane. Zero degrees is along a, with positive
-        angles counterclockwise as viewed from the positive a × b normal.
+        For ``hcb``, ``hcb_ab``, and ``kgm``, the endpoint is ``(a + 2b) / 3``.
+        Zero degrees is along a, with positive angles counterclockwise as viewed
+        from the positive a × b normal.
 
         The returned values are used as the default upper limit and direction of the
         ILS scan when explicit values are not supplied.
 
     Args:
         input_file: CIF structure path.
-        topo: Topology selector: ``"sql"``, ``"sql_ab"``, ``"hcb"``, or ``"kgm"``.
+        topo: Topology selector: ``"sql"``, ``"sql_ab"``, ``"hcb"``, ``"hcb_ab"``, or ``"kgm"``.
         print_shift: Whether to print the calculated default shift.
             Defaults to ``False``.
         slip_path: Optional SQL path: ``"a/2"``, ``"b/2"``, or ``"(a+b)/2"``.
@@ -405,8 +408,6 @@ def default_shift_from_cif(
     Raises:
         ValueError: If ``topo`` or ``slip_path`` is unsupported.
     """
-    if topo not in ("sql", "sql_ab", "hcb", "kgm"):
-        raise ValueError("topo must be 'sql', 'sql_ab', 'hcb', or 'kgm'")
     slip_path = _validate_slip_path(topo, slip_path)
     return _topology_shift(
         Structure.from_file(input_file).lattice.matrix,

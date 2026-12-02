@@ -208,7 +208,8 @@ def test_default_shift_from_cif_hcb_and_kgm_match_for_hex_cell(
 def test_default_shift_from_cif_rejects_invalid_topology() -> None:
     """This test ensures invalid topology names fail fast in default shift computation."""
     with pytest.raises(
-        ValueError, match="topo must be 'sql', 'sql_ab', 'hcb', or 'kgm'"
+        ValueError,
+        match="topo must be 'hcb', 'sql', 'sql_ab', 'hcb_ab', or 'kgm'",
     ):
         cl.default_shift_from_cif("dummy.cif", "bad")
     with pytest.raises(ValueError, match="slip_path must be"):
@@ -251,6 +252,11 @@ def test_standalone_ils_topology_paths(tmp_path: Path) -> None:
     Structure(Lattice.orthorhombic(6, 9, 15), ["C"], [[0, 0, 0.5]]).to(
         filename=source / "sample_z35.cif"
     )
+    length, angle = cl.default_shift_from_cif(
+        str(source / "sample_z35.cif"), "hcb_ab"
+    )
+    assert length == pytest.approx(np.hypot(2, 6))
+    assert angle == pytest.approx(np.degrees(np.arctan2(6, 2)))
     cl.IlsIncl().run(str(source), str(tmp_path), "hcb_ab", ils_length_step=10)
     cl.IlsSerr().run(
         str(source), str(tmp_path), "kgm", "sheet", ils_length_step=10
@@ -276,7 +282,9 @@ def test_standalone_ils_topology_paths(tmp_path: Path) -> None:
     ("max_slip", "angle_deg", "expected_xy"),
     [
         (None, None, (0.0, 4.0)),
-        (1.5, None, (0.0, 1.5)),
+        (1.5, None, (0.0, 1.5)),  # b/2 points along 90° in this cell.
+        (1.5, 270.0, (0.0, -1.5)),
+        (1.5, -90.0, (0.0, -1.5)),
         (None, 0.0, (4.0, 0.0)),
         (1.5, 0.0, (1.5, 0.0)),
     ],
@@ -357,6 +365,32 @@ def test_sql_ab_shift_and_stacking(
                 assert delta - np.round(delta) == pytest.approx(
                     np.zeros(2), abs=1e-7
                 )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("start", "end", "step"),
+    [(-0.01, None, 1.0), (0.0, -0.01, 1.0), (0.0, 1.0, -1.0), (0.0, 1.0, 0.0)],
+)
+def test_invalid_slip_range_fails_before_io(
+    tmp_path: Path, start: float, end: float | None, step: float
+) -> None:
+    message = "nonnegative.*ils_angle.*180°"
+    with pytest.raises(ValueError, match=message):
+        cl.CreateMatrix(
+            ils_length_start=start, ils_length_end=end, ils_length_step=step
+        )
+    for scan in (cl.IlsIncl(), cl.IlsSerr()):
+        with pytest.raises(ValueError, match=message):
+            scan.run(
+                str(tmp_path / "missing"),
+                str(tmp_path / "output"),
+                "hcb",
+                ils_length_start=start,
+                ils_length_end=end,
+                ils_length_step=step,
+            )
+    assert not (tmp_path / "output").exists()
 
 
 @pytest.mark.unit

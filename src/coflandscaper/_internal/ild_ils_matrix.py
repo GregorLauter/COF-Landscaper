@@ -94,6 +94,16 @@ def _same_matrix_cif(existing: Path, generated: Path) -> bool:
     return True
 
 
+def _validate_slip_range(start: float, end: float | None, step: float) -> None:
+    """Validate nominal slip magnitudes before reading or generating structures."""
+    if start < 0 or (end is not None and end < 0) or step <= 0:
+        raise ValueError(
+            "ils_length_start and ils_length_end must be nonnegative and "
+            "ils_length_step must be positive. Use ils_angle to choose a "
+            "direction. Add 180° to the original angle to reverse it."
+        )
+
+
 def _slip_lengths(
     start: float, end: float, step: float, *, automatic_end: bool
 ) -> list[float]:
@@ -232,10 +242,6 @@ def _slip_scan(
     print_shift: bool,
 ) -> tuple[list[float], np.ndarray]:
     """Resolve independent angle and endpoint overrides in the standard frame."""
-    if topo not in {"hcb", "sql", "sql_ab", "hcb_ab", "kgm"}:
-        raise ValueError(
-            "topo must be 'hcb', 'sql', 'sql_ab', 'hcb_ab', or 'kgm'."
-        )
     path = _validate_slip_path(topo, slip_path)
     automatic_end = end is None
     if end is None or angle is None:
@@ -268,6 +274,7 @@ def _write_slip_folder(
     print_shift: bool,
 ) -> None:
     """Write the standalone ILS scan using the first CIF's scan settings."""
+    _validate_slip_range(start, end, step)
     files = list_cifs(input_folder)
     first = _read_layer(files[0])
     lengths, direction = _slip_scan(
@@ -446,13 +453,12 @@ class IlsSerr:
                 values are ``"hcb"``, ``"sql"``, ``"sql_ab"``, ``"hcb_ab"``, and ``"kgm"``.
             cof_name: Optional COF name used for standardized output filenames.
                 Defaults to ``None``.
-            ils_length_step: Interlayer-slipping step size in Å. Defaults to ``1.0``.
-            ils_length_start: Minimum interlayer slipping in Å. Defaults to ``0.0``.
-            ils_length_end: Maximum interlayer slipping in Å. Defaults to ``None``,
-                which uses the automatically determined default ILS shift.
+            ils_length_step: Positive slip increment in Å. Defaults to ``1.0``.
+            ils_length_start: Nonnegative starting slip magnitude in Å. Defaults to ``0.0``.
+            ils_length_end: Nonnegative endpoint magnitude in Å. Defaults to
+                the topology-derived length when omitted.
             ils_angle: Degrees counterclockwise from a, viewed from +a × b.
-                Defaults to ``None``, which
-                uses the automatically determined default ILS direction.
+                Defaults to the topology direction. Add 180° to reverse a scan.
             print_shift: Whether to print automatically determined shift parameters.
                 Defaults to ``False``.
             slip_path: SQL endpoint: ``"a/2"``, ``"b/2"`` or ``"(a+b)/2"``.
@@ -461,7 +467,8 @@ class IlsSerr:
                 and ``ils_angle`` override the corresponding defaults.
 
         Raises:
-            ValueError: If ``topo`` or ``slip_path`` is unsupported.
+            ValueError: If a slip bound is negative, the step is nonpositive,
+                or the topology or slip path is unsupported.
         """
         _write_slip_folder(
             input_folder,
@@ -520,13 +527,12 @@ class IlsIncl:
                 values are ``"hcb"``, ``"sql"``, ``"sql_ab"``, ``"hcb_ab"``, and ``"kgm"``.
             cof_name: Optional COF name used for standardized output filenames.
                 Defaults to ``None``.
-            ils_length_start: Minimum interlayer slipping in Å. Defaults to ``0.0``.
-            ils_length_end: Maximum interlayer slipping in Å. Defaults to ``None``,
-                which uses the automatically determined default ILS shift.
-            ils_length_step: Interlayer-slipping step size in Å. Defaults to ``1.0``.
+            ils_length_start: Nonnegative starting slip magnitude in Å. Defaults to ``0.0``.
+            ils_length_end: Nonnegative endpoint magnitude in Å. Defaults to
+                the topology-derived length when omitted.
+            ils_length_step: Positive slip increment in Å. Defaults to ``1.0``.
             ils_angle: Degrees counterclockwise from a, viewed from +a × b.
-                Defaults to ``None``, which
-                uses the automatically determined default ILS direction.
+                Defaults to the topology direction. Add 180° to reverse a scan.
             print_shift: Whether to print automatically determined shift parameters.
                 Defaults to ``False``.
             slip_path: SQL endpoint: ``"a/2"``, ``"b/2"`` or ``"(a+b)/2"``.
@@ -535,7 +541,8 @@ class IlsIncl:
                 and ``ils_angle`` override the corresponding defaults.
 
         Raises:
-            ValueError: If ``topo`` or ``slip_path`` is unsupported.
+            ValueError: If a slip bound is negative, the step is nonpositive,
+                or the topology or slip path is unsupported.
         """
         _write_slip_folder(
             input_folder,
@@ -572,8 +579,11 @@ class CreateMatrix:
     shift for the selected topology. If this endpoint is less than 0.1 Å beyond
     the preceding sample, only the endpoint is kept. At 0.1 Å both are kept.
     Each SQL run scans one ``slip_path``. The default is ``"(a+b)/2"`` for
-    ``sql`` and ``"a/2"`` for ``sql_ab``. Use separate working directories for
-    independent screening runs with different paths.
+    ``sql`` and ``"a/2"`` for ``sql_ab``. Use separate workflow roots for different
+    directions because the filenames encode slip magnitude but omit the angle.
+    Opposite slips can produce distinct inclined stacks for asymmetric or
+    nonplanar layers. For serrated stacks of identical layers, reversing the
+    slip exchanges the two layers under a periodic translation.
 
     Generated structures are written to
     ``{cof_name}/2_{cof_name}_matrix/{serr|incl}`` and are intended for subsequent
@@ -598,20 +608,23 @@ class CreateMatrix:
             ild_start: Minimum interlayer distance in Å. Defaults to ``3.0``.
             ild_end: Maximum interlayer distance in Å. Defaults to ``4.0``.
             ild_step: Interlayer-distance step size in Å. Defaults to ``0.1``.
-            ils_length_start: Minimum interlayer slipping in Å. Defaults to ``0.0``.
-            ils_length_end: Maximum interlayer slipping in Å. Defaults to ``None``,
-                which uses the automatically determined default ILS shift.
-            ils_length_step: Interlayer-slipping step size in Å. Defaults to ``1.0``.
+            ils_length_start: Nonnegative starting slip magnitude in Å. Defaults to ``0.0``.
+            ils_length_end: Nonnegative endpoint magnitude in Å. Defaults to
+                the topology-derived length when omitted.
+            ils_length_step: Positive slip increment in Å. Defaults to ``1.0``.
             ils_angle: Degrees counterclockwise from a, viewed from +a × b.
-                Defaults to ``None``, which
-                uses the automatically determined default ILS direction.
+                Defaults to the topology direction. Add 180° to reverse a scan.
             print_shift: Whether to print automatically determined ILS-shift parameters.
                 Defaults to ``False``.
             slip_path: SQL endpoint: ``"a/2"``, ``"b/2"`` or ``"(a+b)/2"``.
                 Defaults to ``"(a+b)/2"`` for ``sql`` and ``"a/2"`` for ``sql_ab``.
                 Other topologies use their usual shift. Explicit ``ils_length_end``
                 and ``ils_angle`` override the corresponding defaults.
+
+        Raises:
+            ValueError: If a slip bound is negative or the step is nonpositive.
         """
+        _validate_slip_range(ils_length_start, ils_length_end, ils_length_step)
         self._ild_start = ild_start
         self._ild_end = ild_end
         self._ild_step = ild_step
