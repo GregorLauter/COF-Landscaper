@@ -12,6 +12,7 @@ relaxation.
 
 import re
 import shutil
+import warnings
 from pathlib import Path
 
 import matplotlib as mpl
@@ -21,6 +22,67 @@ import numpy as np
 import pandas as pd
 
 from .ild_ils_utils import get_mode_folders
+
+
+def _read_energy_grid(csv_path: Path) -> pd.DataFrame:
+    """Read absolute energies on sorted nominal (ILD, ILS) axes, retaining holes."""
+    try:
+        rows = pd.read_csv(csv_path, float_precision="round_trip")
+    except pd.errors.EmptyDataError as exc:
+        raise ValueError(f"No valid energies in {csv_path}.") from exc
+
+    fields = ["z", "L", "energy_eV"]
+    if not set(fields).issubset(rows.columns):
+        raise ValueError(f"Expected z, L and energy_eV columns in {csv_path}.")
+    values = rows[fields].apply(pd.to_numeric, errors="coerce").astype(float)
+    finite_coords = np.isfinite(values[["z", "L"]]).all(axis=1)
+    valid = finite_coords & np.isfinite(values["energy_eV"])
+    if not valid.all():
+        report_fields = (
+            ["structure", *fields] if "structure" in rows else fields
+        )
+        excluded = rows.loc[~valid, report_fields].to_dict("records")
+        warnings.warn(
+            f"Excluded non-finite configurations in {csv_path}: {excluded}",
+            stacklevel=2,
+        )
+    if not valid.any():
+        raise ValueError(
+            f"No valid energies with finite ILD and ILS in {csv_path}."
+        )
+
+    coordinates = values.loc[finite_coords]
+    rows[fields] = values
+    samples = rows.loc[valid]
+    repeated = samples.duplicated()
+    if repeated.any():
+        duplicates = (
+            samples.loc[repeated, ["z", "L"]].to_records(index=False).tolist()
+        )
+        warnings.warn(
+            f"Deduplicated identical records at (ILD, ILS) {duplicates} in {csv_path}.",
+            stacklevel=2,
+        )
+        samples = samples.loc[~repeated]
+    conflicts = samples.duplicated(["z", "L"], keep=False)
+    if conflicts.any():
+        records = samples.loc[conflicts].to_dict("records")
+        raise ValueError(
+            f"Conflicting records at identical (ILD, ILS) coordinates in {csv_path}: {records}. Check the underlying data."
+        )
+
+    # Use a strict reshape: aggregating repeated measurements is unsafe here.
+    grid = samples.pivot(index="z", columns="L", values="energy_eV")  # noqa: PD010
+    return grid.reindex(
+        index=np.sort(coordinates["z"].unique()),
+        columns=np.sort(coordinates["L"].unique()),
+    )
+
+
+def _global_minimum_index(energies: np.ndarray) -> tuple[int, int]:
+    """Resolve equal global energies by ascending ILD, then ILS."""
+    row, col = np.unravel_index(np.nanargmin(energies), energies.shape)
+    return int(row), int(col)
 
 
 class Landscape:
@@ -102,8 +164,8 @@ class Landscape:
                 Defaults to `None` (uses `{cof_name}/3_{cof_name}_landscape`).
             colorscheme: Any valid Matplotlib colormap name.
                 Defaults to `"viridis"`.
-            rel_energy_max: Optional max value (eV) to cap relative energies.
-                Values above this are clipped in the plots. Defaults to `None`.
+            rel_energy_max: Optional positive upper display limit (eV). Higher
+                energies saturate the colour scale. Defaults to `None`.
             show_minima_markers: If `True`, mark the global minimum with a red
                 star and (for `minima_mode="local"`) additional local minima
                 with orange stars. Defaults to `True`.
@@ -155,31 +217,10 @@ class Landscape:
             figure_path = heatmap_dir / f"pes_{folder_tag}{lot_tag}.png"
             write_rel_csv = True
 
-        df = pd.read_csv(csv_path)
-        df2 = df.dropna(subset=["z", "L", "energy_eV"]).copy()
-        if df2.empty:
-            raise ValueError(
-                "No entries with parsed z/L. Check naming like ..._z30_..._L020.cif"
-            )
-
-        abs_grid = df2.pivot_table(
-            index="z", columns="L", values="energy_eV", aggfunc="last"
-        ).sort_index()
-
-        if abs_grid.empty:
-            raise ValueError(
-                "No matching rows for a z/L grid. Check CSV content."
-            )
-
-        vals = np.array(abs_grid.to_numpy(), dtype=float)
-        mask = np.isfinite(vals)
-        if not mask.any():
-            raise ValueError("Grid has no finite energies (unexpected).")
-
-        global_min = vals[mask].min()
-        rel_grid = abs_grid - global_min
-        if rel_energy_max is not None:
-            rel_grid = rel_grid.clip(lower=0.0, upper=float(rel_energy_max))
+        abs_grid = _read_energy_grid(csv_path)
+        energies = abs_grid.to_numpy(dtype=float)
+        g_row, g_col = _global_minimum_index(energies)
+        rel_grid = abs_grid - energies[g_row, g_col]
 
         if write_rel_csv:
             if rel_grid_csv_path is None:
@@ -194,7 +235,16 @@ class Landscape:
         minima_mode_norm = (minima_mode or "global").strip().lower()
         if minima_mode_norm not in {"global", "local"}:
             raise ValueError("minima_mode must be 'global' or 'local'.")
+        local_minima = []
+        if show_minima_markers and minima_mode_norm == "local":
+            local_minima = [
+                point
+                for point in self._find_local_minima(energies)
+                if point != (g_row, g_col)
+            ]
         vmax = float(rel_energy_max) if rel_energy_max is not None else None
+        if vmax is not None and (not np.isfinite(vmax) or vmax <= 0):
+            raise ValueError("rel_energy_max must be finite and positive.")
         x_vals = rel_grid.columns.to_numpy(dtype=float)
         y_vals = rel_grid.index.to_numpy(dtype=float)
         xx, yy = np.meshgrid(x_vals, y_vals)
@@ -207,7 +257,24 @@ class Landscape:
         y_points = yy[finite]
         e_points = data[finite]
 
-        tri = mtri.Triangulation(x_points, y_points)
+        if len(np.unique(x_points)) < 2 or len(np.unique(y_points)) < 2:
+            raise ValueError("A 2D PES requires noncollinear finite samples.")
+        try:
+            tri = mtri.Triangulation(x_points, y_points)
+        except RuntimeError as exc:
+            raise ValueError(
+                "Cannot triangulate the finite PES samples."
+            ) from exc
+        if not finite.all():
+            # A triangle may join three corners of one sampled grid cell,
+            # but must never span a missing row, column or interior vertex.
+            indices = np.argwhere(finite)[tri.triangles]
+            bridges = (np.ptp(indices, axis=1) > 1).any(axis=1)
+            if bridges.all():
+                raise ValueError(
+                    "No adjacent finite samples form a PES triangle."
+                )
+            tri.set_mask(bridges)
 
         vmin = float(np.nanmin(e_points))
         vmax_data = float(np.nanmax(e_points))
@@ -222,8 +289,8 @@ class Landscape:
         def _style_axes(ax: plt.Axes) -> None:
             ax.set_xlabel("Inter Layer Slipping [Å]", fontsize=12)
             ax.set_ylabel("Inter Layer Distance [Å]", fontsize=12)
-            ax.set_xlim(float(np.nanmin(x_points)), float(np.nanmax(x_points)))
-            ax.set_ylim(float(np.nanmin(y_points)), float(np.nanmax(y_points)))
+            ax.set_xlim(float(x_vals[0]), float(x_vals[-1]))
+            ax.set_ylim(float(y_vals[0]), float(y_vals[-1]))
             ax.grid(visible=True, alpha=0.16, linewidth=0.6)
             if show_header and show_title_block:
                 title_name = cof_name or "COF"
@@ -283,8 +350,6 @@ class Landscape:
         ax.clabel(cs, inline=True, fmt="%.1f", fontsize=10)
 
         if show_minima_markers:
-            min_pos = np.unravel_index(np.nanargmin(data), data.shape)
-            g_row, g_col = min_pos
             ax.scatter(
                 [x_vals[g_col]],
                 [y_vals[g_row]],
@@ -297,25 +362,19 @@ class Landscape:
                 label="Global Minimum",
             )
 
-            if minima_mode_norm == "local":
-                local_minima = [
-                    (ly, lx)
-                    for ly, lx in self._find_local_minima(data)
-                    if (ly, lx) != (g_row, g_col)
-                ]
-                if local_minima:
-                    ys, xs = zip(*local_minima, strict=False)
-                    ax.scatter(
-                        [x_vals[ix] for ix in xs],
-                        [y_vals[iy] for iy in ys],
-                        marker="*",
-                        s=180,
-                        facecolor="orange",
-                        edgecolor="white",
-                        linewidth=1.2,
-                        zorder=6,
-                        label="Local Minima",
-                    )
+            if local_minima:
+                ys, xs = zip(*local_minima, strict=False)
+                ax.scatter(
+                    [x_vals[ix] for ix in xs],
+                    [y_vals[iy] for iy in ys],
+                    marker="*",
+                    s=180,
+                    facecolor="orange",
+                    edgecolor="white",
+                    linewidth=1.2,
+                    zorder=6,
+                    label="Local Minima",
+                )
 
             ax.legend(loc="upper left", frameon=True, framealpha=0.95)
 
@@ -356,6 +415,10 @@ class Landscape:
         landscape. The global minimum can be marked automatically, and additional local
         minima can be shown when ``minima_mode="local"``.
 
+        Non-finite samples are reported and left empty. Identical records are
+        deduplicated with a warning. Conflicting records at the same ILD and ILS
+        raise a ValueError. Contours require adjacent, finite grid samples.
+
         By default, energy data are read from
         ``{cof_name}/3_{cof_name}_landscape`` and the generated PES figures are written
         to the same directory.
@@ -366,8 +429,8 @@ class Landscape:
             dft: If ``True``, read DFT single-point CSV files with the ``_dft`` suffix.
                 Defaults to ``False``.
             colorscheme: Matplotlib colormap used for the PES. Defaults to ``"viridis"``.
-            rel_energy_max: Optional upper limit for displayed relative energies.
-                Values above the limit are clipped. Defaults to ``None``.
+            rel_energy_max: Optional positive upper colour limit (eV). Interpolation
+                and minimum detection use uncapped energies. Defaults to ``None``.
             show_minima_markers: Whether to mark detected minima on the PES. Defaults to
                 ``True``.
             minima_mode: Minima mode used for plotting: ``"global"`` marks only the
@@ -537,24 +600,9 @@ class SelectCofs:
             FileNotFoundError: If CSV is missing.
             ValueError: If CSV has no valid `z/L/energy` rows.
         """
-        if not csv_path.exists():
-            raise FileNotFoundError(f"CSV not found: {csv_path}")
-        df = pd.read_csv(csv_path)
-        df2 = df.dropna(subset=["z", "L", "energy_eV"]).copy()
-        if df2.empty:
-            raise ValueError(f"CSV has no valid z/L/energy rows: {csv_path}")
-        sel = (
-            df2.sort_values(["energy_eV", "z", "L"])
-            .head(1)
-            .reset_index(drop=True)
-        )
-        z_num = pd.to_numeric(sel["z"], errors="coerce").iloc[0]
-        l_num = pd.to_numeric(sel["L"], errors="coerce").iloc[0]
-        if pd.isna(z_num) or pd.isna(l_num):
-            raise ValueError(
-                f"CSV global minimum has non-numeric z/L values: {csv_path}"
-            )
-        return [(float(z_num), float(l_num))]
+        grid = _read_energy_grid(csv_path)
+        row, col = _global_minimum_index(grid.to_numpy(dtype=float))
+        return [(float(grid.index[row]), float(grid.columns[col]))]
 
     def _local_minima_from_csv(
         self, csv_path: Path
@@ -571,30 +619,11 @@ class SelectCofs:
             FileNotFoundError: If CSV is missing.
             ValueError: If CSV has no valid `z/L/energy` rows.
         """
-        if not csv_path.exists():
-            raise FileNotFoundError(f"CSV not found: {csv_path}")
-        df = pd.read_csv(csv_path)
-        df2 = df.dropna(subset=["z", "L", "energy_eV"]).copy()
-        if df2.empty:
-            raise ValueError(f"CSV has no valid z/L/energy rows: {csv_path}")
-
-        abs_grid = df2.pivot_table(
-            index="z", columns="L", values="energy_eV", aggfunc="last"
-        ).sort_index()
-        if abs_grid.empty:
-            return []
-
-        data = np.array(abs_grid.to_numpy(), dtype=float)
-        minima_idx = Landscape()._find_local_minima(data)
-        if not minima_idx:
-            return []
-
-        z_vals = list(abs_grid.index)
-        L_vals = list(abs_grid.columns)
-        selections = [
-            (float(z_vals[i]), float(L_vals[j])) for i, j in minima_idx
+        grid = _read_energy_grid(csv_path)
+        indices = Landscape()._find_local_minima(grid.to_numpy(dtype=float))
+        return [
+            (float(grid.index[i]), float(grid.columns[j])) for i, j in indices
         ]
-        return self._dedupe_selections(selections)
 
     def _parse_z_L_from_stem(self, stem: str):
         """Parse `_z` and `_L` tags from a CIF stem.
@@ -711,6 +740,10 @@ class SelectCofs:
         By default, the global minimum of each requested stacking mode is selected
         automatically from the corresponding single-point energy CSV. Setting
         ``autoselect_minima="local"`` selects local minima instead.
+
+        Automatic selections use validated, finite absolute energies independently
+        of the landscape colour limit. Equal neighbouring energies do not qualify
+        as strict local minima.
 
         Additional ILD/ILS sampling points can be supplied independently for serrated
         and inclined stacking using ``selections_serr`` and ``selections_incl``. These

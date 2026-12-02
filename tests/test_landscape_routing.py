@@ -3,8 +3,13 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 import pytest
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.collections import PathCollection
 from matplotlib.figure import Figure
+from matplotlib.tri import TriContourSet
 
 import coflandscaper as cl
 
@@ -150,3 +155,181 @@ def test_landscape_level_of_theory(
         show=False,
     )
     assert labels == expected
+
+
+def _capture_landscape(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    **options,
+) -> Figure:
+    figures: list[Figure] = []
+    monkeypatch.setattr(
+        Figure, "savefig", lambda fig, *_a, **_kw: figures.append(fig)
+    )
+    cl.Landscape().run(
+        "cof",
+        mode="incl",
+        input_folder=str(tmp_path),
+        output_folder=str(tmp_path),
+        minima_mode="local",
+        **options,
+    )
+    return figures[0]
+
+
+def _marker_coordinates(figure: Figure) -> dict[str, set[tuple[float, float]]]:
+    return {
+        str(artist.get_label()): {
+            (float(y), float(x))
+            for x, y in np.asarray(artist.get_offsets(), dtype=float)
+        }
+        for artist in figure.axes[0].collections
+        if isinstance(artist, PathCollection)
+    }
+
+
+def test_minimum_markers_and_copied_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Three strict minima including a corner, a shallow dip and an irregular endpoint.
+    values = [
+        [5, 4, 9, 3, 2.5],
+        [4, 0.1, 9, 4, 3],
+        [0.2, 0.12, 8, 5, 100],
+        [0, 0.14, 10, 5, 100],
+    ]
+    rows = [
+        (3 + i / 10, slip, energy)
+        for i, row in enumerate(values)
+        for slip, energy in zip([0, 1, 2, 3, 3.2], row, strict=True)
+    ]
+    csv = tmp_path / "cof_sp_energies_incl.csv"
+    pd.DataFrame(rows, columns=["z", "L", "energy_eV"]).to_csv(
+        csv, index=False
+    )
+    original = csv.read_bytes()
+    markers = {
+        "Global Minimum": {(3.3, 0.0)},
+        "Local Minima": {(3.1, 1.0), (3.0, 3.2)},
+    }
+    for cap in (None, 0.1, 0.5, 2.5, 5.0):
+        assert (
+            _marker_coordinates(
+                _capture_landscape(tmp_path, monkeypatch, rel_energy_max=cap)
+            )
+            == markers
+        )
+    assert not _marker_coordinates(
+        _capture_landscape(tmp_path, monkeypatch, show_minima_markers=False)
+    )
+
+    matrix = tmp_path / "matrix"
+    matrix.mkdir()
+
+    def filename(z, slip):
+        return f"cof_z{round(10 * z)}_L{round(10 * slip):03d}_incl.cif"
+
+    for z, slip, _ in rows:
+        (matrix / filename(z, slip)).touch()
+    manual = (3.2, 2.0)
+    for mode, expected in [
+        ("local", set.union(*markers.values())),
+        ("global", markers["Global Minimum"]),
+    ]:
+        selected = tmp_path / mode
+        cl.SelectCofs().run(
+            "cof",
+            mode="incl",
+            autoselect_minima=mode,
+            selections_incl=[manual],
+            energy_csv=csv,
+            input_folder=str(matrix),
+            output_folder=str(selected),
+        )
+        assert {p.name for p in selected.glob("*.cif")} == {
+            filename(*k) for k in expected | {manual}
+        }
+    assert csv.read_bytes() == original
+
+
+def _pixel(figure: Figure, x: float, y: float) -> np.ndarray:
+    canvas = FigureCanvasAgg(figure)
+    canvas.draw()
+    image = np.asarray(canvas.buffer_rgba())
+    px, py = figure.axes[0].transData.transform((x, y)).round().astype(int)
+    return image[-1 - py, px, :3]
+
+
+def test_outlier_triangle_contour_and_saturation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The plane on the three sampled vertices is E = 100 * ILS eV.
+    (tmp_path / "cof_sp_energies_incl.csv").write_text(
+        "z,L,energy_eV\n3,0,0\n3,1,100\n4,0,0\n"
+    )
+    for cap in (0.5, 0.65, 3.25):
+        figure = _capture_landscape(
+            tmp_path,
+            monkeypatch,
+            rel_energy_max=cap,
+            show_minima_markers=False,
+        )
+        filled, lines = figure.axes[0].collections
+        assert isinstance(filled, TriContourSet)
+        assert isinstance(lines, TriContourSet)
+        level = 0.25 if cap != 0.5 else 0.5 * 6 / 13
+        index = np.flatnonzero(
+            np.isclose(np.asarray(lines.levels), level)
+        ).item()
+        vertices = np.concatenate(lines.allsegs[index])
+        assert len(vertices) >= 2
+        np.testing.assert_allclose(
+            vertices[:, 0], level / 100, atol=1e-12, rtol=0
+        )
+        assert filled.get_clim() == pytest.approx((0, cap))
+        expected = np.rint(np.array(plt.get_cmap("viridis")(1.0)[:3]) * 255)
+        np.testing.assert_allclose(
+            _pixel(figure, 0.42, 3.21), expected, atol=1
+        )
+
+
+def test_missing_samples_leave_holes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A missing interior site and an entire failed column remain blank in the actual plot.
+    rows = [
+        (z, slip, 1.0 + z + slip if slip != 4 else np.inf)
+        for z in range(5)
+        for slip in range(7)
+        if (z, slip) != (2, 2)
+    ]
+    pd.DataFrame(rows, columns=["z", "L", "energy_eV"]).to_csv(
+        tmp_path / "cof_sp_energies_incl.csv", index=False
+    )
+    with pytest.warns(UserWarning, match="Excluded non-finite"):
+        fig = _capture_landscape(
+            tmp_path,
+            monkeypatch,
+            rel_energy_max=0.5,
+            show_minima_markers=False,
+        )
+    fig.axes[0].grid(visible=False)
+    for x, y in [(2.02, 2.02), (4.02, 2.02)]:
+        np.testing.assert_array_equal(_pixel(fig, x, y), [255, 255, 255])
+    assert not np.all(_pixel(fig, 5.48, 2.33) == 255)
+
+
+def test_shallow_minimum_survives_rounding_in_relative_energies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # These distinct absolute energies coincide after subtracting the large reference.
+    assert 3.15 + 1e16 == 3.2 + 1e16
+    (tmp_path / "cof_sp_energies_incl.csv").write_text(
+        "z,L,energy_eV\n3,0,-1e16\n3,1,6\n3,2,4\n4,0,6\n4,1,6\n"
+        "4,2,3.2\n5,0,4\n5,1,3.2\n5,2,3.15\n"
+    )
+    figure = _capture_landscape(tmp_path, monkeypatch, rel_energy_max=1.0)
+    assert _marker_coordinates(figure) == {
+        "Global Minimum": {(3, 0)},
+        "Local Minima": {(5, 2)},
+    }

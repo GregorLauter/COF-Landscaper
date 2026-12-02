@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from pathlib import Path
 
 import pandas as pd
@@ -257,3 +258,86 @@ def test_energy_source_and_stale_selection(
     with pytest.raises(ValueError, match="stale CIFs"):
         select("a", explicit=dft)
     assert [p.name for p in Path("a").iterdir()] == ["c_z30_L000_incl.cif"]
+
+
+def test_shared_validation_reports_invalid_and_duplicate_rows(
+    tmp_path: Path,
+) -> None:
+    csv = tmp_path / "grid.csv"
+    csv.write_text(
+        "structure,z,L,energy_eV\nwinner,3,0,-1\nwinner,3,0,-1\n"
+        "higher,3,1,4\nlost,4,0,NaN\nbadpos,4,1,inf\nbadneg,5,0,-inf\nbadcoord,inf,2,-100\n"
+    )
+    selector = cl.SelectCofs()
+    for select in (
+        selector._local_minima_from_csv,
+        selector._global_minima_from_csv,
+    ):
+        with pytest.warns(
+            UserWarning, match=r"Excluded|Deduplicated"
+        ) as emitted:
+            assert select(csv) == [(3.0, 0.0)]
+        messages = [str(item.message) for item in emitted]
+        assert any(
+            all(s in message for s in ("lost", "badpos", "badneg", "badcoord"))
+            for message in messages
+        )
+        assert any(
+            "Deduplicated" in message and "(3.0, 0.0)" in message
+            for message in messages
+        )
+
+
+@pytest.mark.parametrize(
+    "last", ["other,3,0,1", "same,3,0,1.0000000000000002"]
+)
+def test_conflicting_samples_rejected_by_plot_and_selection(
+    tmp_path: Path, last: str
+) -> None:
+    csv = tmp_path / "cof_sp_energies_incl.csv"
+    csv.write_text(f"structure,z,L,energy_eV\nsame,3,0,1\n{last}\n")
+    with pytest.raises(
+        ValueError, match=r"Conflicting.*Check the underlying data"
+    ):
+        cl.Landscape().run(
+            "cof",
+            mode="incl",
+            input_folder=str(tmp_path),
+            output_folder=str(tmp_path),
+        )
+    with pytest.raises(ValueError, match="Conflicting"):
+        cl.SelectCofs()._local_minima_from_csv(csv)
+    with pytest.raises(ValueError, match="Conflicting"):
+        cl.SelectCofs()._global_minima_from_csv(csv)
+
+
+@pytest.mark.parametrize(
+    "source", ["", "z,L,energy_eV\n", "z,L,energy_eV\n3,0,-inf\n3,1,NaN\n"]
+)
+def test_empty_or_entirely_invalid_grid(tmp_path: Path, source: str) -> None:
+    csv = tmp_path / "grid.csv"
+    csv.write_text(source)
+    notice = (
+        pytest.warns(UserWarning, match="Excluded non-finite")
+        if "-inf" in source
+        else nullcontext()
+    )
+    with notice, pytest.raises(ValueError, match="No valid energies"):
+        cl.SelectCofs()._global_minima_from_csv(csv)
+
+
+def test_strict_neighbours_plateau_and_missing_axis(tmp_path: Path) -> None:
+    csv = tmp_path / "grid.csv"
+    csv.write_text(
+        "z,L,energy_eV\n3,0,0\n3,1,0\n3,1.1,4\n"
+        "4,0,3\n4,1,2\n4,1.1,3\n5,0,4\n5,1,3\n5,1.1,1\n"
+    )
+    selector = cl.SelectCofs()
+    assert selector._global_minima_from_csv(csv) == [(3, 0)]
+    # Middle point is defeated by a diagonal; adjacent equal globals are not strict.
+    assert selector._local_minima_from_csv(csv) == [(5, 1.1)]
+    csv.write_text("z,L,energy_eV\n3,0,1\n3,1,NaN\n3,1.1,2\n")
+    with pytest.warns(UserWarning, match="Excluded non-finite"):
+        assert (
+            selector._local_minima_from_csv(csv) == []
+        )  # Isolated valid points.
