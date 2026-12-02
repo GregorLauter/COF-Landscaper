@@ -23,7 +23,14 @@ from ase.io import read
 from ase.optimize import LBFGS
 
 from .mace import _default_mace
-from .site_identity import read_sites, write_sites
+from .site_identity import (
+    check_existing_layers,
+    layer_count,
+    prepare_opt_layers,
+    read_sites,
+    write_sites,
+)
+from .utilities import optimization_layer_counts, positive_layer_count
 
 if TYPE_CHECKING:
     from ase.atoms import Atoms
@@ -428,6 +435,7 @@ class GeometryOpt:
         preopt_topo: str | None = None,
         *,
         preopt_name: str | None = None,
+        target_layers: int | None = None,
         fmax: float | None = None,
     ) -> bool:
         """Optimize one CIF structure and write the resulting structure.
@@ -442,6 +450,7 @@ class GeometryOpt:
             preopt_topo: Optional 2D topology. Sets its ideal angles and a 15
                 Angstrom height, then relaxes only atoms and the a/b lengths.
                 Cannot be combined with ``fixed_cell=True``.
+            target_layers: Optional verified layer count for a selected stage-4 cell.
             preopt_name: COF name for a single-layer preoptimisation. This stage
                 requires convergence before stacking.
             fmax: Force threshold in eV/Å for this run. Defaults to the
@@ -462,6 +471,9 @@ class GeometryOpt:
             input_path,
             p1=self._require_p1 and Path(input_path).suffix.lower() == ".cif",
         )
+        if target_layers is not None:
+            atoms = prepare_opt_layers(atoms, target_layers)
+            check_existing_layers(Path(output_path), target_layers)
         if preopt_topo is not None:
             _prepare_preopt_cell(atoms, preopt_topo)
         self._apply_constraints(atoms)
@@ -511,10 +523,19 @@ class GeometryOpt:
             warnings.warn(message, category=UserWarning, stacklevel=2)
         return bool(converged)
 
-    def optimize_cof(self, input_path: str, output_path: str) -> bool:
+    def optimize_cof(
+        self,
+        input_path: str,
+        output_path: str,
+        *,
+        target_layers: int | None = None,
+    ) -> bool:
         """Optimize one CIF with full atomic and unit-cell relaxation.
 
         ASE reports CIF parsing warnings according to the caller's warning settings.
+
+        An explicit target_layers periodically replicates an identified input along c.
+        By default the supplied cell is used directly.
 
         This is the low-level public interface for optimizing a single explicitly
         specified structure. Atomic coordinates and the complete unit cell are
@@ -530,7 +551,9 @@ class GeometryOpt:
             ``True`` if the optimization converged within ``max_steps``; otherwise
             ``False``.
         """
-        return self._optimize_cof(input_path, output_path)
+        return self._optimize_cof(
+            input_path, output_path, target_layers=target_layers
+        )
 
     def run_preopt(
         self,
@@ -606,17 +629,26 @@ class GeometryOpt:
             self._fix_z = prev_fix_z
 
     def process_cifs(
-        self, input_folder: str, output_folder: str
+        self,
+        input_folder: str,
+        output_folder: str,
+        *,
+        target_layers: int | None = None,
     ) -> dict[str, bool]:
         """Optimize all CIF files in one folder and return convergence flags.
 
         Args:
             input_folder: Folder containing input CIF files.
             output_folder: Folder where optimized CIF files are written.
+            target_layers: Optional periodic layer count. By default use each input cell.
 
         Returns:
             Mapping from structure stem to convergence status.
         """
+        if target_layers is not None:
+            target_layers = positive_layer_count(
+                target_layers, "target_layers"
+            )
         stale = {p.name for p in Path(output_folder).glob("*.cif")} - {
             p.name for p in Path(input_folder).glob("*.cif")
         }
@@ -630,7 +662,9 @@ class GeometryOpt:
             if file_name.endswith(".cif"):
                 input_path = os.path.join(input_folder, file_name)
                 output_path = os.path.join(output_folder, file_name)
-                converged = self.optimize_cof(input_path, output_path)
+                converged = self.optimize_cof(
+                    input_path, output_path, target_layers=target_layers
+                )
                 convergence_by_structure[Path(file_name).stem] = converged
         return convergence_by_structure
 
@@ -829,13 +863,12 @@ class GeometryOpt:
                     and (mode_tag, cif_path.stem) not in convergence_map
                 ):
                     continue
+                atoms = read_sites(cif_path, required=True)
+                layers = layer_count(atoms)
                 try:
-                    atoms = cast("Atoms", read(str(cif_path)))
                     atoms.calc = self.calc
-                    energy_ev = float(atoms.get_potential_energy())
-                    # Serrated mode stores a bilayer; report per-layer energy.
                     energy_ev_per_layer = (
-                        energy_ev / 2.0 if mode_tag == "serr" else energy_ev
+                        float(atoms.get_potential_energy()) / layers
                     )
                     rows.append(
                         {
@@ -892,6 +925,9 @@ class GeometryOpt:
         output_base: str | None = None,
         input_base: str | None = None,
         save_opt_energies_csv: bool = True,
+        *,
+        opt_layers_inclined: int = 2,
+        opt_layers_serrated: int = 2,
     ) -> None:
         """Run the normal full-cell optimization workflow for selected structure(s).
 
@@ -915,6 +951,9 @@ class GeometryOpt:
                 ``{cof_name}/3_{cof_name}_landscape/selection``.
             save_opt_energies_csv: Whether to write the consolidated per-layer
                 optimized-energy CSV. Defaults to ``True``.
+            opt_layers_inclined: Positive target layer count for inclined selections.
+            opt_layers_serrated: Positive even target layer count for serrated selections.
+                Both modes default to two layers.
         """
         from .ild_ils_utils import get_mode_folders
 
@@ -929,14 +968,24 @@ class GeometryOpt:
         ):
             output_base_path = Path(cof_name) / output_base_path
 
+        counts = optimization_layer_counts(
+            opt_layers_inclined, opt_layers_serrated
+        )
+        modes = [
+            Path(folder).name for folder in get_mode_folders(cof_name, mode)
+        ]
+        for tag in modes:
+            for cif in (output_base_path / tag).glob("*.cif"):
+                check_existing_layers(cif, counts[tag])
+
         mode_output_folders: dict[str, Path] = {}
         convergence_map: dict[tuple[str, str], bool] = {}
-        for folder in get_mode_folders(cof_name, mode):
-            mode_tag = os.path.basename(folder)
+        for mode_tag in modes:
             target_output = output_base_path / mode_tag
             mode_convergence = self.process_cifs(
                 input_folder=f"{input_base}/{mode_tag}",
                 output_folder=str(target_output),
+                target_layers=counts[mode_tag],
             )
             for structure_name, converged in mode_convergence.items():
                 convergence_map[(mode_tag, structure_name)] = converged

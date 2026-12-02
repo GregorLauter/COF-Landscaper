@@ -242,3 +242,55 @@ def test_square_diagonal_four_way_tie_and_primitive_repeat(
     q = stacking_metrics(AseAtomsAdaptor.get_atoms(sup))
     assert q["ILS"] == pytest.approx(np.sqrt(50))
     assert q["mean_internal"] == pytest.approx(0, abs=1e-13)
+
+
+def test_multilayer_analysis_view_and_pxrd(tmp_path, monkeypatch) -> None:
+    import csv
+    from unittest.mock import Mock
+
+    import coflandscaper as cl
+    from coflandscaper._internal.site_identity import prepare_opt_layers
+
+    monkeypatch.chdir(tmp_path)
+    base = Path("demo/4_demo_optimization")
+    folder = base / "incl"
+    folder.mkdir(parents=True)
+    cif = folder / "sample.cif"
+    a = bilayer((1, 0), (-1, 0))
+    write_sites(cif, a)
+    (base / "demo_opt_energies_per_layer.csv").write_text(
+        "structure,stacking_mode,energy_eV_per_layer,energy_rel_eV_per_layer\nsample,incl,-2,0\n"
+    )
+    analyze = cl.AnalyzeStacking().analyze
+    assert analyze("demo", "incl").ILD.tolist() == ["3.50"]
+    write_sites(cif, prepare_opt_layers(a, 4))
+    with pytest.warns(UserWarning, match="sample.cif: 4 layers"):
+        result = analyze("demo", "incl", print_values=True)
+    assert result.ILD.tolist() == result.ILS.tolist() == [""]
+    with Path("demo/5_demo_analysis/final_structures.csv").open() as f:
+        (row,) = csv.DictReader(f)
+    assert (row["Stacking"], row["filename"], row["layers"]) == (
+        "incl",
+        "sample.cif",
+        "4",
+    )
+    assert float(row["energy_eV_per_layer"]) == -2.0
+    assert all(
+        not row[k]
+        for k in ("ILD", "ILS", "interface_ILD", "internal_xy", "stored_xy")
+    )
+    view = Mock()
+    viewer = cl.VisualizeCOF()
+    monkeypatch.setattr(viewer, "_view_single", lambda **_kwargs: view)
+    with pytest.warns(UserWarning, match="4 layers"):
+        assert viewer.visualize_cof("demo", "incl") == [view]
+    view.show.assert_called_once()
+    pxrd = cl.PXRD()
+    assert (
+        pxrd._load_stacking_values(
+            "demo", "opt", "incl", "sample.cif", dft=False
+        )
+        is None
+    )
+    xy = Path(pxrd.run("demo", "incl")["incl"]) / "sample.xy"
+    assert np.loadtxt(xy)[:, 1].max() > 0

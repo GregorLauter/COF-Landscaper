@@ -25,11 +25,15 @@ from ase.geometry import cellpar_to_cell
 
 from .site_identity import (
     SITE_ID,
+    check_existing_layers,
+    layer_count,
+    prepare_opt_layers,
     read_sites,
     site_label,
     site_map,
     write_sites,
 )
+from .utilities import optimization_layer_counts
 
 HARTREE_TO_EV = 27.211386245988
 
@@ -310,8 +314,8 @@ def _job_title(parents: int, layers: int, geometry_lines: list[str]) -> str:
     return f"CLSTACK1 {parents} {layers} {digest}"
 
 
-def _extract_identified_geometry(lines: list[str], job: Path) -> Atoms:
-    """Authenticate the submitted input, initial numbered geometry and final serials."""
+def _identified_job(job: Path) -> tuple[list[str], int, int]:
+    """Verify the CLSTACK1 digest against the original numbered input cell."""
     if not job.is_file():
         raise ValueError(
             f"Original CRYSTAL .d12 required to restore stacking identities: {job}"
@@ -335,6 +339,22 @@ def _extract_identified_geometry(lines: list[str], job: Path) -> Atoms:
         raise ValueError(
             "CRYSTAL output does not match the original indexed input."
         )
+    return source, parents, layers
+
+
+def _check_job_echo(lines: list[str], title: str) -> None:
+    """Require the same identified input in the CRYSTAL output."""
+    titles = {s.strip() for s in lines if s.lstrip().startswith("CLSTACK1 ")}
+    if titles != {title}:
+        raise ValueError(
+            "CRYSTAL output does not match the original indexed input."
+        )
+
+
+def _extract_identified_geometry(lines: list[str], job: Path) -> Atoms:
+    """Authenticate the submitted input, initial numbered geometry and final serials."""
+    source, parents, layers = _identified_job(job)
+    count = parents * layers
     ref = np.array([s.split() for s in source[6 : 6 + count]], float)
     params = np.array(source[4].split(), float)
     start = next(
@@ -350,10 +370,7 @@ def _extract_identified_geometry(lines: list[str], job: Path) -> Atoms:
         raise ValueError(
             "Missing initial or final CRYSTAL geometry for verified correspondence."
         )
-    if not any(s.strip() == title for s in lines[:start]):
-        raise ValueError(
-            "CRYSTAL output does not match the original indexed input."
-        )
+    _check_job_echo(lines[:start], source[0])
     initial = _parse_fallback_structure(lines[: start + 3 + count])
     if (
         initial is None
@@ -440,7 +457,11 @@ class Crystal:
         self._post_block = post_block
 
     def _convert_one(
-        self, cif_path: Path, output_path: Path | None = None
+        self,
+        cif_path: Path,
+        output_path: Path | None = None,
+        *,
+        target_layers: int | None = None,
     ) -> Path:
         """Convert one CIF file into one CRYSTAL `.d12` file.
 
@@ -453,6 +474,8 @@ class Crystal:
             Path to the generated `.d12` file.
         """
         atoms = read_sites(cif_path, p1=True)
+        if target_layers is not None:
+            atoms = prepare_opt_layers(atoms, target_layers)
         labels = atoms.arrays.get(SITE_ID)
         if labels is not None:
             index = site_map(labels, atoms.get_chemical_symbols())
@@ -474,6 +497,12 @@ class Crystal:
             if labels is not None
             else cif_path.stem
         )
+        if target_layers is not None and out_path.with_suffix(".out").exists():
+            old, _, _ = _identified_job(out_path)
+            if old[0] != title:
+                raise ValueError(
+                    f"{out_path}: existing output belongs to a different input geometry. Use a fresh calculation directory or explicitly remove the previous results."
+                )
         out.insert(0, title)
         if self._post_block.strip():
             out.append(self._post_block.strip())
@@ -499,6 +528,16 @@ class Crystal:
         Raises:
             FileNotFoundError: If ``input_folder`` does not exist.
         """
+        self._convert_folder(input_folder, output_folder)
+
+    def _convert_folder(
+        self,
+        input_folder: str,
+        output_folder: str | None,
+        *,
+        target_layers: int | None = None,
+    ) -> None:
+        """Write one job per CIF, replicating only selected optimisation cells."""
         in_path = Path(input_folder)
         if not in_path.exists():
             raise FileNotFoundError(f"Input folder not found: {in_path}")
@@ -511,7 +550,9 @@ class Crystal:
                 subdir = out_path / cif.stem
                 subdir.mkdir(parents=True, exist_ok=True)
                 target = subdir / (cif.stem + ".d12")
-                self._convert_one(cif, output_path=target)
+                self._convert_one(
+                    cif, output_path=target, target_layers=target_layers
+                )
             except ValueError as exc:
                 raise ValueError(
                     f"Invalid CRYSTAL input {cif}: {exc}"
@@ -799,9 +840,8 @@ class CrystalOpt(Crystal):
     converged optimized energies, and reconstructs optimized CIF structures from
     completed CRYSTAL outputs.
 
-    Serrated structures are represented as bilayers in the COF-Landscaper
-    workflow, so their reported optimization energies are divided by two when
-    stored as per-layer energies.
+    Optimisation energies are divided by the verified layer count in the
+    matching submitted CLSTACK1 geometry.
 
     Returns:
         None.
@@ -882,6 +922,9 @@ END"""
         mode: str,
         input_base_folder: str | None = None,
         output_base_folder: str | None = None,
+        *,
+        opt_layers_inclined: int = 2,
+        opt_layers_serrated: int = 2,
     ) -> None:
         """Generate CRYSTAL geometry-optimization inputs for selected structures.
 
@@ -896,6 +939,8 @@ END"""
                 ``{cof_name}/3_{cof_name}_landscape/selection``.
             output_base_folder: Optional output base-folder override. Defaults to
                 ``{cof_name}/4_{cof_name}_optimization``.
+            opt_layers_inclined: Positive target layer count (default two).
+            opt_layers_serrated: Positive even target layer count (default two).
         """
         from .ild_ils_utils import get_mode_folders
 
@@ -904,11 +949,42 @@ END"""
         if output_base_folder is None:
             output_base_folder = f"{cof_name}/4_{cof_name}_optimization"
 
-        for folder in get_mode_folders(cof_name, mode):
-            mode_tag = Path(folder).name
-            self.run(
-                input_folder=f"{input_base_folder}/{mode_tag}",
-                output_folder=f"{output_base_folder}/dft_{mode_tag}",
+        counts = optimization_layer_counts(
+            opt_layers_inclined, opt_layers_serrated
+        )
+        modes = [
+            Path(folder).name for folder in get_mode_folders(cof_name, mode)
+        ]
+        for tag in modes:
+            folder = Path(output_base_folder) / f"dft_{tag}"
+            for cif in folder.rglob("*.cif"):
+                check_existing_layers(cif, counts[tag])
+            outputs = self._collect_out_files([folder])
+            jobs = set(folder.rglob("*.d12")) | {
+                p.with_suffix(".d12") for p in outputs
+            }
+            for job in sorted(jobs):
+                try:
+                    src, _, layers = _identified_job(job)
+                    if layers != counts[tag]:
+                        raise ValueError(
+                            f"existing job has {layers} layers, requested {counts[tag]}"
+                        )
+                    output = job.with_suffix(".out")
+                    if output.is_file():
+                        _check_job_echo(
+                            output.read_text(errors="ignore").splitlines(),
+                            src[0],
+                        )
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{job}: {exc}. Use a fresh calculation directory or explicitly remove the previous results."
+                    ) from exc
+        for tag in modes:
+            self._convert_folder(
+                f"{input_base_folder}/{tag}",
+                f"{output_base_folder}/dft_{tag}",
+                target_layers=counts[tag],
             )
 
     def read(
@@ -919,7 +995,7 @@ END"""
         """Extract optimized CRYSTAL energies from one output folder.
 
         Converged total energies are converted from Hartree to electronvolts and
-        reported on a per-layer basis. Serrated bilayer energies are divided by two.
+        reported per layer using the verified count in each matching CLSTACK1 job.
 
         Args:
             input_folder: Folder containing CRYSTAL optimization output files.
@@ -972,19 +1048,10 @@ END"""
                 energy_au = self._extract_energy_au(text)
                 if energy_au is None:
                     raise ValueError("Energy not found or not converged")
-                energy_ev = energy_au * HARTREE_TO_EV
-                energy_ev_per_layer = (
-                    energy_ev / 2.0 if mode_tag == "serr" else energy_ev
-                )
-                rows.append(
-                    {
-                        "structure": out_path.stem,
-                        "stacking_mode": mode_tag,
-                        "energy_eV_per_layer": energy_ev_per_layer,
-                    }
-                )
             except Exception as exc:
                 failed.append((str(out_path), repr(exc)))
+                continue
+            rows.append(self._energy_row(out_path, text, energy_au, mode_tag))
 
         if not rows:
             raise RuntimeError(
@@ -1001,6 +1068,19 @@ END"""
             print("Total failed:", len(failed))
 
         return energies_csv_path
+
+    @staticmethod
+    def _energy_row(
+        out_path: Path, text: str, energy_au: float, mode: str
+    ) -> dict[str, str | float]:
+        """Normalise the converged total using the matching, authenticated input."""
+        source, _, layers = _identified_job(out_path.with_suffix(".d12"))
+        _check_job_echo(text.splitlines(), source[0])
+        return {
+            "structure": out_path.stem,
+            "stacking_mode": mode,
+            "energy_eV_per_layer": energy_au * HARTREE_TO_EV / layers,
+        }
 
     def _collect_out_files(self, input_paths: list[Path]) -> list[Path]:
         """Collect valid CRYSTAL .out files from one or more folders.
@@ -1087,19 +1167,10 @@ END"""
                 energy_au = self._extract_energy_au(text)
                 if energy_au is None:
                     raise ValueError("Energy not found or not converged")
-                energy_ev = energy_au * HARTREE_TO_EV
-                energy_ev_per_layer = (
-                    energy_ev / 2.0 if mode_tag == "serr" else energy_ev
-                )
-                rows.append(
-                    {
-                        "structure": out_path.stem,
-                        "stacking_mode": mode_tag,
-                        "energy_eV_per_layer": energy_ev_per_layer,
-                    }
-                )
             except Exception as exc:
                 failed.append((str(out_path), repr(exc)))
+                continue
+            rows.append(self._energy_row(out_path, text, energy_au, mode_tag))
 
         if not rows:
             raise RuntimeError(
@@ -1197,6 +1268,7 @@ END"""
             out_dir.mkdir(parents=True, exist_ok=True)
 
             out_cif = out_dir / f"{out_path.stem}.cif"
+            check_existing_layers(out_cif, layer_count(structure))
             write_sites(out_cif, structure)
             outputs.append(out_cif)
 

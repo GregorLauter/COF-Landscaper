@@ -25,6 +25,7 @@ from pymatgen.core import Structure
 from .ild_ils_utils import list_cifs
 from .site_identity import (
     identified_supercell,
+    layer_count,
     read_sites,
     read_structure_sites,
     write_structure_sites,
@@ -145,7 +146,15 @@ class AnalyzeStacking:
 
     def _compute_metrics(self, input_file: str) -> dict[str, float | str]:
         """Measure the identified structure independently of its starting mode."""
-        metrics = stacking_metrics(read_sites(input_file, required=True))
+        atoms = read_sites(input_file, required=True)
+        layers = layer_count(atoms)
+        if layers > 2:
+            warnings.warn(
+                f"{input_file}: {layers} layers; skipping detailed stacking descriptors (supported for one or two layers).",
+                stacklevel=2,
+            )
+            return {"layers": layers}
+        metrics = stacking_metrics(atoms)
         if (
             "near-boundary" in str(metrics["physical_image_status"])
             or metrics["internal_image_status"] == "near-boundary"
@@ -263,6 +272,7 @@ class AnalyzeStacking:
         slipping (ILS) values for each structure and writes the results to a
         consolidated ``final_structures.csv`` file. When matching optimization-energy
         data are available, absolute and relative per-layer energies are included.
+        Cells above two layers retain their rows and energies with empty descriptors.
 
         The ``source`` argument selects the workflow stage to analyze:
 
@@ -338,7 +348,6 @@ class AnalyzeStacking:
                 print(" ILD (Å)  ILS (Å)  Erel (eV)")
             for input_file in files:
                 metrics = self._compute_metrics(input_file)
-                ild, ils = float(metrics["ILD"]), float(metrics["ILS"])
                 structure_name = os.path.splitext(
                     os.path.basename(input_file)
                 )[0]
@@ -351,7 +360,11 @@ class AnalyzeStacking:
                     rel_display = (
                         "--" if np.isnan(energy_rel) else f"{energy_rel:.1f}"
                     )
-                    print(f" {ild:6.2f}  {ils:7.2f}  {rel_display:>9}")
+                    ild, ils = (
+                        f"{float(metrics[k]):.2f}" if k in metrics else "--"
+                        for k in ("ILD", "ILS")
+                    )
+                    print(f" {ild:>6}  {ils:>7}  {rel_display:>9}")
                 rows.append(
                     {
                         "Stacking": selected_mode,
@@ -384,7 +397,11 @@ class AnalyzeStacking:
             rows, columns=["Stacking", "filename", "ILD", "ILS"]
         )
         for column in ("ILD", "ILS"):
-            table[column] = table[column].map("{:.2f}".format)
+            table[column] = (
+                table[column]
+                .map("{:.2f}".format, na_action="ignore")
+                .fillna("")
+            )
         return table
 
     def run(
@@ -651,12 +668,11 @@ class VisualizeCOF:
             )
             for input_file in files:
                 metrics = analyzer._compute_metrics(input_file)
-                ild, ils = float(metrics["ILD"]), float(metrics["ILS"])
-
                 name = os.path.basename(input_file)
-                print(
-                    f"{label} | {name}: ILD = {ild:.2f} Å, ILS = {ils:.2f} Å"
-                )
+                caption = f"{label} | {name}"
+                if "ILD" in metrics:
+                    caption += f": ILD = {float(metrics['ILD']):.2f} Å, ILS = {float(metrics['ILS']):.2f} Å"
+                print(caption)
 
                 struct = Structure.from_file(input_file)
                 supercell_struct = struct * supercell_size

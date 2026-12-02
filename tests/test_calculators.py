@@ -190,12 +190,14 @@ def test_geometry_opt_energy_csv_replaces_only_processed_mode(
     incl_folder.mkdir(parents=True)
     serr_folder.mkdir(parents=True)
 
-    (incl_folder / "cof-1_a_incl.cif").write_text(
-        "data_dummy\n", encoding="utf-8"
+    from coflandscaper._internal.site_identity import SITE_ID, write_sites
+
+    atoms = Atoms(
+        "Cu2", cell=[6, 6, 8], positions=[[0, 0, 0], [0, 0, 4]], pbc=True
     )
-    (serr_folder / "cof-1_a_serr.cif").write_text(
-        "data_dummy\n", encoding="utf-8"
-    )
+    atoms.new_array(SITE_ID, np.array(["CuCL0L0P1N2", "CuCL0L1P1N2"]))
+    for folder in (incl_folder, serr_folder):
+        write_sites(folder / f"cof-1_a_{folder.name}.cif", atoms)
 
     existing = pd.DataFrame(
         [
@@ -218,14 +220,7 @@ def test_geometry_opt_energy_csv_replaces_only_processed_mode(
     csv_path = output_base / "cof-1_opt_energies_per_layer.csv"
     existing.to_csv(csv_path, index=False)
 
-    def fake_read(path: str):
-        if path.endswith("cof-1_a_incl.cif"):
-            return _DummyAtoms(energy=-8.5)
-        if path.endswith("cof-1_a_serr.cif"):
-            return _DummyAtoms(energy=-20.0)
-        raise AssertionError(f"Unexpected path: {path}")
-
-    monkeypatch.setattr(calc_mod, "read", fake_read)
+    monkeypatch.setattr(Atoms, "get_potential_energy", lambda _self: -20.0)
 
     opt = object.__new__(GeometryOpt)
     opt.calc = EMT()
@@ -261,9 +256,25 @@ def test_geometry_opt_energy_csv_replaces_only_processed_mode(
     ].iloc[0]
 
     assert float(serr_row["energy_eV_per_layer"]) == -10.0
-    assert float(incl_row["energy_eV_per_layer"]) == -8.5
+    assert float(incl_row["energy_eV_per_layer"]) == -10.0
     assert bool(incl_row["stopped_due_to_max_steps"])
     assert not bool(serr_row["stopped_due_to_max_steps"])
+
+    monkeypatch.setattr(Atoms, "get_potential_energy", lambda _self: -16.0)
+    opt._write_optimized_energy_csv(
+        "cof-1", {"incl": incl_folder}, output_base
+    )
+    partial = pd.read_csv(csv_path).set_index("stacking_mode")
+    assert partial.loc["incl", "energy_eV_per_layer"] == -8.0
+    assert partial.loc["incl", "energy_rel_eV_per_layer"] == 2.0
+    assert partial.loc["serr", "energy_eV_per_layer"] == -10.0
+    before = csv_path.read_bytes()
+    write(incl_folder / "cof-1_a_incl.cif", atoms)
+    with pytest.raises(ValueError, match="identity"):
+        opt._write_optimized_energy_csv(
+            "cof-1", {"incl": incl_folder}, output_base
+        )
+    assert csv_path.read_bytes() == before
 
 
 @pytest.mark.unit
@@ -408,8 +419,9 @@ def test_geometry_opt_run_routes_both_modes(
     calls: list[tuple[str, str]] = []
 
     def record_process(
-        input_folder: str, output_folder: str
+        input_folder: str, output_folder: str, *, target_layers: int
     ) -> dict[str, bool]:
+        assert target_layers == 2
         calls.append((input_folder, output_folder))
         return {"candidate": Path(input_folder).name == "incl"}
 
@@ -1005,3 +1017,108 @@ def test_opt_preserves_same_element_lineage(
     assert result.positions[1, 2] == pytest.approx(
         original.positions[1, 2] + 0.25
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "layers", "target"),
+    [
+        ("incl", 1, 1),
+        ("incl", 1, 2),
+        ("incl", 1, 3),
+        ("serr", 2, 2),
+        ("serr", 2, 4),
+    ],
+)
+def test_periodic_stage4_cell(
+    tmp_path, monkeypatch, mode, layers, target
+) -> None:
+    from coflandscaper._internal.site_identity import (
+        SITE_ID,
+        read_sites,
+        site_map,
+        write_sites,
+    )
+
+    folder = tmp_path / "selected" / mode
+    folder.mkdir(parents=True)
+    source = folder / "sample.cif"
+    atoms = Atoms(
+        "CN" * layers,
+        positions=[
+            [i + layer, i, 0.3 + layer * 3.4]
+            for layer in range(layers)
+            for i in range(2)
+        ],
+        cell=[[8, 0, 0], [1, 10, 0], [1.5, -0.7, 3.4 * layers]],
+        pbc=True,
+    )
+    atoms.new_array(
+        SITE_ID,
+        np.array(
+            [
+                f"{s}CL{i}L{j}P2N{layers}"
+                for j in range(layers)
+                for i, s in enumerate("CN")
+            ]
+        ),
+    )
+    write_sites(source, atoms)
+    original = source.read_bytes()
+    parent = read_sites(source)
+    output = tmp_path / "opt"
+    opt = GeometryOpt(calculator=EMT())
+    monkeypatch.setattr(calc_mod.LBFGS, "run", lambda *_args, **_kwargs: True)
+    kwargs = (
+        {"opt_layers_inclined": target}
+        if mode == "incl"
+        else {"opt_layers_serrated": target}
+    )
+    opt.run(
+        "x",
+        mode,
+        str(output),
+        str(folder.parent),
+        save_opt_energies_csv=False,
+        **kwargs,
+    )
+    result = output / mode / source.name
+    final = read_sites(result, required=True)
+    idx = site_map(final.arrays[SITE_ID], final.get_chemical_symbols())
+    assert idx.shape == (2, target)
+    np.testing.assert_allclose(final.cell[:2], parent.cell[:2], atol=1e-12)
+    np.testing.assert_allclose(
+        final.cell[2], parent.cell[2] * (target // layers), atol=1e-12
+    )
+    for i, j in np.ndindex(2, target):
+        expected = (
+            parent.positions[2 * (j % layers) + i]
+            + (j // layers) * parent.cell[2]
+        )
+        delta = final.cell.scaled_positions(
+            [final.positions[idx[i, j]] - expected]
+        )
+        np.testing.assert_allclose(delta, np.rint(delta), atol=1e-12)
+    assert source.read_bytes() == original
+    if target != layers:
+        saved = result.read_bytes()
+        with pytest.raises(ValueError, match="fresh calculation directory"):
+            opt.run(
+                "x",
+                mode,
+                str(output),
+                str(folder.parent),
+                save_opt_energies_csv=False,
+                opt_layers_inclined=1,
+                opt_layers_serrated=2,
+            )
+        assert result.read_bytes() == saved
+    if layers == 2:
+        with pytest.raises(ValueError, match="integer multiple"):
+            opt.optimize_cof(
+                str(source), str(tmp_path / "new.cif"), target_layers=3
+            )
+    write(source, atoms)
+    with pytest.raises(ValueError, match="identit"):
+        opt.optimize_cof(
+            str(source), str(tmp_path / "unknown.cif"), target_layers=target
+        )

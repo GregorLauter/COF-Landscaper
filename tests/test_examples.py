@@ -124,3 +124,73 @@ def test_standard_workflows_pass_preopt_topology(
             )
     assert seen["cof_name"] == "workflow-test"
     assert seen["topo"] == topo
+
+
+@pytest.mark.parametrize(
+    ("counts", "valid"),
+    [
+        (None, True),
+        ((1, 2), True),
+        ((3, 4), True),
+        ((True, 2), False),
+        ((2, 3), False),
+        ((0, 2), False),
+        ((2, -2), False),
+        ((1.5, 2), False),
+        ((2, "4"), False),
+    ],
+)
+def test_runner_optimization_layers(
+    tmp_path, monkeypatch, counts, *, valid: bool
+) -> None:
+    from unittest.mock import Mock
+
+    hpc = _MAIN_WORKFLOW / "hpc"
+    workflow = runpy.run_path(str(hpc / "cof-landscaper_2d.py"))[
+        "run_workflow"
+    ]
+    params = json.loads((hpc / "cof-landscaper_2d.params.json").read_text())
+    assert (
+        params.pop("OPT_LAYERS_INCLINED"),
+        params.pop("OPT_LAYERS_SERRATED"),
+    ) == (2, 2)
+    if counts is not None:
+        params.update(
+            zip(
+                ("OPT_LAYERS_INCLINED", "OPT_LAYERS_SERRATED"),
+                counts,
+                strict=True,
+            )
+        )
+    params.update(CALCULATOR="emt", CALCULATOR_KWARGS={})
+    monkeypatch.chdir(tmp_path)
+    build = Mock()
+    monkeypatch.setattr(cl.BuildCOF2D, "build", build)
+    for cls, method in (
+        (cl.GeometryOpt, "run_preopt"),
+        (cl.CreateMatrix, "run"),
+        (cl.SinglePoint, "run"),
+        (cl.Landscape, "run"),
+        (cl.SelectCofs, "run"),
+        (cl.AnalyzeStacking, "analyze"),
+        (cl.PXRD, "run"),
+        (cl.PXRD, "extract_peaks"),
+        (cl.PXRD, "plot_sim_vs_exp"),
+    ):
+        monkeypatch.setattr(cls, method, Mock())
+    if not valid:
+        with pytest.raises(ValueError, match="OPT_LAYERS"):
+            workflow(params)
+        build.assert_not_called()
+        assert not list(tmp_path.iterdir())
+        return
+    selected = Mock()
+    monkeypatch.setattr(cl.GeometryOpt, "run", selected)
+    workflow(params)
+    inc, serr = counts or (2, 2)
+    selected.assert_called_once_with(
+        params["COF_NAME"],
+        mode=params["MODE"],
+        opt_layers_inclined=inc,
+        opt_layers_serrated=serr,
+    )

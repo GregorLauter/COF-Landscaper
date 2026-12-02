@@ -13,6 +13,8 @@
     "default_dtype": "float64"
   },
   "PREOPT_FMAX": 0.03,
+  "OPT_LAYERS_INCLINED": 2,
+  "OPT_LAYERS_SERRATED": 2,
   "OPT_FMAX": 0.01,
   "MAX_STEPS": 2000,
   "FIX_Z": true,

@@ -16,6 +16,7 @@ from pymatgen.io.ase import AseAtomsAdaptor
 from pymatgen.io.cif import CifWriter
 
 from .ild_ils_utils import _basal_frame
+from .utilities import positive_layer_count
 
 SITE_ID = "cof_site_id"
 _PATTERN = re.compile(
@@ -67,6 +68,44 @@ def site_map(labels, symbols) -> np.ndarray:
             "Inconsistent element for corresponding parent sites."
         )
     return index
+
+
+def layer_count(atoms: Atoms) -> int:
+    """Count layers only from complete, verified parent/layer identities."""
+    return site_map(
+        atoms.arrays.get(SITE_ID, []), atoms.get_chemical_symbols()
+    ).shape[1]
+
+
+def prepare_opt_layers(atoms: Atoms, target: int) -> Atoms:
+    """Periodically extend the full stored c vector for stage-4 optimisation."""
+    target = positive_layer_count(target, "target_layers")
+    layers = layer_count(atoms)
+    if target % layers:
+        raise ValueError(
+            f"Requested {target} layers must be an integer multiple of the verified input count {layers}."
+        )
+    if target == layers:
+        return atoms
+    structure: Structure = AseAtomsAdaptor.get_structure(atoms)
+    return AseAtomsAdaptor.get_atoms(
+        identified_supercell(structure, (1, 1, target // layers))
+    )
+
+
+def check_existing_layers(path: Path, expected: int) -> None:
+    """Protect an existing result against incompatible or unverified multiplicity."""
+    if path.exists():
+        try:
+            actual = layer_count(read_sites(path, required=True))
+            if actual != expected:
+                raise ValueError(
+                    f"existing cell has {actual} layers, requested {expected}"
+                )
+        except ValueError as exc:
+            raise ValueError(
+                f"{path}: {exc}. Use a fresh calculation directory or explicitly remove the previous results."
+            ) from exc
 
 
 def read_sites(

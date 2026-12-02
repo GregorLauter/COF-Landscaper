@@ -252,19 +252,46 @@ def test_dft_optimization_routes_nested_jobs_by_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
+    import numpy as np
+    from ase import Atoms
+
+    from coflandscaper._internal.dft import HARTREE_TO_EV
+    from coflandscaper._internal.site_identity import SITE_ID, write_sites
+
     base = Path("c/4_c_optimization")
-    for mode in ("incl", "serr"):
-        job = base / f"dft_{mode}" / "same"
-        job.mkdir(parents=True)
-        (job / "same.out").write_text(
-            "TOTAL ENERGY + DISP + GCP (AU) -4.0\n TELAPSE 0:01\nfinal"
-        )
     reader = cl.CrystalOpt()
+    for mode, layers in (("incl", 1), ("serr", 2)):
+        folder = Path("c/3_c_landscape/selection") / mode
+        folder.mkdir(parents=True)
+        atoms = Atoms(
+            "C" * layers,
+            cell=[8, 9, layers * 4],
+            pbc=True,
+            positions=[[i, 0, 4 * i] for i in range(layers)],
+        )
+        atoms.new_array(
+            SITE_ID, np.array([f"CCL0L{i}P1N{layers}" for i in range(layers)])
+        )
+        write_sites(folder / "same.cif", atoms)
+    reader.generate_input("c", "both", opt_layers_serrated=4)
+    for mode, layers in (("incl", 2), ("serr", 4)):
+        job = base / f"dft_{mode}" / "same"
+        title = (job / "same.d12").read_text().splitlines()[0]
+        assert title.startswith(f"CLSTACK1 1 {layers} ")
+        (job / "same.out").write_text(
+            title
+            + "\nTOTAL ENERGY + DISP + GCP (AU) -4.0\n TELAPSE 0:01\nfinal"
+        )
+    with pytest.raises(ValueError, match="fresh calculation directory"):
+        reader.generate_input("c", "both")
     (table,) = reader.read_output("c", "both")
     expected = pd.read_csv(table)
     assert expected["stacking_mode"].tolist() == ["incl", "serr"]
     assert expected.loc[0, "energy_eV_per_layer"] == pytest.approx(
-        2 * expected.loc[1, "energy_eV_per_layer"]
+        -4 * HARTREE_TO_EV / 2
+    )
+    assert expected.loc[1, "energy_eV_per_layer"] == pytest.approx(
+        -4 * HARTREE_TO_EV / 4
     )
     assert reader.read(str(base / "dft_incl")) == table
     pd.testing.assert_frame_equal(pd.read_csv(table), expected)
@@ -272,4 +299,15 @@ def test_dft_optimization_routes_nested_jobs_by_mode(
     (base / "dft_serr/same/same.out").write_text("incomplete")
     with pytest.raises(RuntimeError, match="keeping existing"):
         reader.read_output("c", "both")
+    assert table.read_bytes() == saved
+    job = base / "dft_incl/same/same.d12"
+    original = job.read_text()
+    job.write_text(original.replace("CLSTACK1", "historical"))
+    with pytest.raises(ValueError, match="Missing verified"):
+        reader.read(str(base / "dft_incl"))
+    job.write_text(original)
+    out = job.with_suffix(".out")
+    out.write_text(out.read_text().replace("CLSTACK1", "unmatched"))
+    with pytest.raises(ValueError, match="does not match"):
+        reader.read_output("c", "incl")
     assert table.read_bytes() == saved

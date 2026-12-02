@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from numbers import Integral
 from pathlib import Path
 from typing import TypedDict
 
@@ -52,6 +53,30 @@ def get_calculator_options(params: dict[str, object]) -> _CalculatorOptions:
     if not isinstance(kwargs, dict):
         raise TypeError("CALCULATOR_KWARGS must be a JSON object")
     return {"calculator": selector, "calculator_kwargs": kwargs}
+
+
+def positive_layer_count(value: object, name: str) -> int:
+    """Return an exact positive integer layer count."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, Integral)
+        or value <= 0
+    ):
+        raise ValueError(f"{name} must be a positive integer, got {value!r}.")
+    return int(value)
+
+
+def optimization_layer_counts(
+    inclined: object, serrated: object
+) -> dict[str, int]:
+    """Validate stage-4 layer counts for both starting modes."""
+    incl = positive_layer_count(inclined, "OPT_LAYERS_INCLINED")
+    serr = positive_layer_count(serrated, "OPT_LAYERS_SERRATED")
+    if serr % 2:
+        raise ValueError(
+            "OPT_LAYERS_SERRATED must be a positive even integer."
+        )
+    return {"incl": incl, "serr": serr}
 
 
 def get_int_param(params: dict[str, object], key: str) -> int:

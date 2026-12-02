@@ -31,6 +31,10 @@ def run_workflow(params: dict[str, Any]) -> None:
     topology = params["TOPOLOGY"]
     mode = params["MODE"]
     minima_mode = params["MINIMA_MODE"]
+    counts = cl.utilities.optimization_layer_counts(
+        params.get("OPT_LAYERS_INCLINED", 2),
+        params.get("OPT_LAYERS_SERRATED", 2),
+    )
     options = cl.utilities.get_calculator_options(params)
 
     for key in (
@@ -96,7 +100,12 @@ def run_workflow(params: dict[str, Any]) -> None:
         selections_serr=[(d, s) for d, s in (params["EXTRA_SERR"] or [])],
         selections_incl=[(d, s) for d, s in (params["EXTRA_INCL"] or [])],
     )
-    optimizer.run(cof_name, mode=mode)
+    optimizer.run(
+        cof_name,
+        mode=mode,
+        opt_layers_inclined=counts["incl"],
+        opt_layers_serrated=counts["serr"],
+    )
     cl.AnalyzeStacking().analyze(cof_name, mode=mode)
 
     angle_min, angle_max = params["PXRD_TWO_THETA_RANGE"]

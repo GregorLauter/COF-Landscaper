@@ -884,7 +884,9 @@ def _record_scaling_inputs(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("layers", [1, 4])
 def test_generate_scaled_cif_scales_in_plane_vectors(
+    layers: int,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -899,11 +901,13 @@ def test_generate_scaled_cif_scales_in_plane_vectors(
     )
     from coflandscaper._internal.site_identity import (
         SITE_ID,
+        prepare_opt_layers,
         read_sites,
         write_sites,
     )
 
     original.new_array(SITE_ID, np.array(["CCL0L0P1N1"]))
+    original = prepare_opt_layers(original, layers)
     write_sites(source_path, original)
     pxrd = cl.PXRD()
     pxrd._peak_workflow = (tmp_path / "cof-a", "opt", False)
@@ -926,17 +930,34 @@ def test_generate_scaled_cif_scales_in_plane_vectors(
             pxrd.generate_scaled_cif("cof-a", "serr")["original_structure"]
         )
     scaled = read_sites(output, required=True)
-    assert scaled.arrays[SITE_ID].tolist() == ["CCL0L0P1N1"]
+    np.testing.assert_array_equal(
+        scaled.arrays[SITE_ID], original.arrays[SITE_ID]
+    )
     assert output == Path(
         "cof-a/6_cof-a_scaling/scaling/serr/original_structure_1.0237.cif"
     )
-    assert scaled.cell.lengths() == pytest.approx([10.237, 20.474, 30.0])
+    assert scaled.cell.lengths() == pytest.approx(
+        [10.237, 20.474, 30.0 * layers]
+    )
     assert scaled.positions[0] == pytest.approx([1.0237, 2.0474, 3.0])
     assert capsys.readouterr().out == ""
     with pytest.warns(UserWarning, match="interlayer spacing"):
         pxrd.generate_scaled_cif("cof-a", "serr", print_scale_factor=True)
     assert capsys.readouterr().out == (
         "Applied in-plane scale factor: 1.0237 (+2.37%)\n"
+    )
+
+    from ase.calculators.emt import EMT
+    from ase.optimize import LBFGS
+
+    monkeypatch.setattr(LBFGS, "run", lambda *_args, **_kwargs: True)
+    cl.GeometryOpt(calculator=EMT()).run_fixed("cof-a", "serr")
+    relaxed = read_sites(
+        Path("cof-a/6_cof-a_scaling/postopt/serr") / output.name, required=True
+    )
+    np.testing.assert_allclose(relaxed.cell.array, scaled.cell.array)
+    np.testing.assert_array_equal(
+        relaxed.arrays[SITE_ID], scaled.arrays[SITE_ID]
     )
 
 
