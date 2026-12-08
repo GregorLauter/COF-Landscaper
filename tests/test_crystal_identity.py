@@ -1,10 +1,17 @@
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 from ase import Atoms
 
-from coflandscaper import CrystalOpt
+from coflandscaper import (
+    PXRD,
+    AnalyzeStacking,
+    CrystalOpt,
+    Porosity,
+    VisualizeCOF,
+)
 from coflandscaper._internal import dft
 from coflandscaper._internal.site_identity import (
     SITE_ID,
@@ -13,12 +20,14 @@ from coflandscaper._internal.site_identity import (
 )
 
 
-def fraction_block(frac: np.ndarray, order: list[int]) -> list[str]:
+def fraction_block(
+    frac: np.ndarray, order: list[int], cell: str = "10 10 8 90 90 90"
+) -> list[str]:
     return [
         "LATTICE PARAMETERS (ANGSTROMS AND DEGREES)",
         "A B C ALPHA BETA GAMMA",
-        "10 10 8 90 90 90",
-        "ATOMS IN THE ASYMMETRIC UNIT 4 - ATOMS IN THE UNIT CELL: 4",
+        cell,
+        f"ATOMS IN THE ASYMMETRIC UNIT {len(frac)} - ATOMS IN THE UNIT CELL: {len(frac)}",
         "ATOM X/A Y/B Z/C",
         "*****",
         *[f"{i + 1} T 6 C " + " ".join(map(str, frac[i])) for i in order],
@@ -93,8 +102,6 @@ def test_identified_crystal_job(tmp_path: Path, *, cartesian: bool) -> None:
     np.testing.assert_allclose(
         result.get_scaled_positions(), final, atol=1e-12
     )
-    from coflandscaper import AnalyzeStacking
-
     assert AnalyzeStacking()._collect_cifs(mode) == [str(path)]
     original = path.read_bytes()
     with pytest.raises(ValueError, match="Incompatible calculator"):
@@ -162,3 +169,229 @@ def test_archived_crystal23_cartesian_and_fractional_serials() -> None:
     np.testing.assert_allclose(
         a.get_scaled_positions(), b.get_scaled_positions(), atol=2e-11, rtol=0
     )
+
+
+def _candidate(root: Path, stem: str, layers: int) -> Path:
+    folder = root / "input"
+    folder.mkdir(parents=True, exist_ok=True)
+    atoms = Atoms(
+        "C" * (2 * layers),
+        cell=[10, 10, 3.5 * layers],
+        pbc=True,
+        scaled_positions=[
+            [0.2 * (p + 1), 0.1, (k + 0.2) / layers]
+            for p in range(2)
+            for k in range(layers)
+        ],
+    )
+    atoms.new_array(
+        SITE_ID,
+        np.array(
+            [f"CCL{p}L{k}P2N{layers}" for p in range(2) for k in range(layers)]
+        ),
+    )
+    path = folder / f"{stem}.cif"
+    write_sites(path, atoms[::-1])
+    return path
+
+
+def _completed(job: Path, energy: float) -> None:
+    lines, parents, layers = dft._identified_job(job)
+    n = parents * layers
+    frac = np.array([row.split()[1:] for row in lines[6 : 6 + n]], float)
+    order = list(reversed(range(n)))
+    job.with_suffix(".out").write_text(
+        "\n".join(
+            [
+                lines[0],
+                *fraction_block(frac, order, lines[4]),
+                "FINAL OPTIMIZED GEOMETRY",
+                *fraction_block(
+                    frac + np.array([0.01, 0, 0]), order, lines[4]
+                ),
+                f"TOTAL ENERGY + DISP + GCP (AU) {energy}",
+                " TELAPSE 0:01",
+                "end",
+            ]
+        )
+    )
+
+
+def test_standalone_refinement(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    root = Path("DFT")
+    cases = {"001": (1, -2), "NA": (2, -6), "four.layer": (4, -8)}
+    sources = {
+        name: _candidate(root, name, layers).read_bytes()
+        for name, (layers, _) in cases.items()
+    }
+    calc = CrystalOpt(shrink="1 1 4")
+    jobs = calc.prepare_refinement()
+    assert jobs == calc.prepare_refinement()
+    for job in jobs:
+        layers, energy = cases[job.stem]
+        assert job == root / "jobs" / job.stem / f"{job.stem}.d12"
+        _, parents, submitted_layers = dft._identified_job(job)
+        assert (parents, submitted_layers) == (2, layers)
+        _completed(job, energy)
+
+    csv_path = calc.read_refinement()
+    assert csv_path == root / "energies.csv"
+    folder = root / "optimized"
+    assert {p.name for p in folder.iterdir()} == {
+        f"{name}.cif" for name in cases
+    }
+    table = pd.read_csv(
+        csv_path, dtype={"structure": str}, keep_default_na=False
+    ).set_index("structure")
+    assert list(table) == [
+        "n_atoms",
+        "energy_eV",
+        "energy_eV_per_atom",
+        "energy_rel_eV_per_atom",
+    ]
+    for name, (layers, energy) in cases.items():
+        filename = f"{name}.cif"
+        original = root / "input" / filename
+        assert original.read_bytes() == sources[name]
+        initial = read_sites(original, required=True)
+        final = read_sites(folder / filename, required=True)
+        assert set(initial.arrays[SITE_ID]) == set(final.arrays[SITE_ID])
+        np.testing.assert_allclose(
+            final.get_scaled_positions(),
+            initial.get_scaled_positions()[::-1] + np.array([0.01, 0, 0]),
+        )
+        per_atom = energy / (2 * layers)
+        assert table.loc[name].tolist() == pytest.approx(
+            [
+                2 * layers,
+                energy * dft.HARTREE_TO_EV,
+                per_atom * dft.HARTREE_TO_EV,
+                (per_atom + 1.5) * dft.HARTREE_TO_EV,
+            ]
+        )
+    assert calc.read_refinement() == csv_path
+    with pytest.warns(UserWarning, match="4 layers"):
+        analysis = AnalyzeStacking().analyze_folder()
+    assert analysis["Stacking"].isna().all()
+    analysis = analysis.set_index("filename")
+    assert analysis.loc["001.cif", "ILD"] == pytest.approx(3.5)
+    assert analysis.loc["NA.cif", "ILS"] == pytest.approx(0)
+    assert pd.isna(analysis.loc["four.layer.cif", "ILD"])
+    assert analysis.loc["four.layer.cif", "n_atoms"] == 8
+    assert analysis.loc["four.layer.cif", "energy_eV"] == pytest.approx(
+        -8 * dft.HARTREE_TO_EV
+    )
+    assert (root / "analysis/final_structures.csv").is_file()
+
+    monkeypatch.setattr("py3Dmol.view.show", lambda _self: None)
+    assert len(VisualizeCOF().view(folder)) == len(cases)
+    xy = Path(PXRD().produce_xy(folder, root / "analysis/xy"))
+    assert {p.stem for p in xy.glob("*.xy")} == set(cases)
+    monkeypatch.setattr(
+        "coflandscaper._internal.porosity.find_spec", lambda _name: True
+    )
+    monkeypatch.setattr(Porosity, "_analyse", lambda _self, _cif: {})
+    pores = Porosity().run(
+        input_path=folder, output_path=root / "analysis/porosity.csv"
+    )
+    assert set(pores.structure) == set(cases)
+
+
+def test_refinement_rejects_incompatible_or_partial_results(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "independent"
+    a = _candidate(root, "candidate-a", 1)
+    write_sites(a.with_name("bad.cif"), Atoms("C", cell=[4, 4, 4], pbc=True))
+    calc = CrystalOpt()
+    with pytest.raises(ValueError, match="identity"):
+        calc.prepare_refinement(root)
+    assert not (root / "jobs").exists()
+    a.with_name("bad.cif").unlink()
+    (first,) = calc.prepare_refinement(root)
+    _completed(first, -1)
+    csv_path = calc.read_refinement(root)
+    cif = root / "optimized" / a.name
+    saved = (csv_path.read_bytes(), cif.read_bytes())
+    second = _candidate(root, "candidate-b", 2)
+    _, job = calc.prepare_refinement(root)
+    with pytest.raises(FileNotFoundError, match="candidate-b"):
+        calc.read_refinement(root)
+    out = job.with_suffix(".out")
+    out.write_text(first.with_suffix(".out").read_text())
+    with pytest.raises(ValueError, match="does not match"):
+        calc.read_refinement(root)
+    _completed(job, -9)
+    completed = out.read_text()
+    out.write_text(completed.replace("TELAPSE", "incomplete"))
+    with pytest.raises(ValueError, match="completed CRYSTAL energy"):
+        calc.read_refinement(root)
+    out.write_text(completed)
+    with pytest.raises(ValueError, match="Incompatible calculator"):
+        CrystalOpt(functional="PBE").read_refinement(root)
+    assert (csv_path.read_bytes(), cif.read_bytes()) == saved
+    assert not (root / "optimized" / second.name).exists()
+    calc.read_refinement(root)
+    table = pd.read_csv(csv_path).set_index("structure")
+    assert table.loc["candidate-a", "energy_rel_eV_per_atom"] == pytest.approx(
+        1.75 * dft.HARTREE_TO_EV
+    )
+    csv_bytes = csv_path.read_bytes()
+    cif.write_text("unrelated CIF")
+    with pytest.raises(
+        ValueError, match="Incompatible existing optimized CIF"
+    ):
+        calc.read_refinement(root)
+    assert cif.read_text() == "unrelated CIF"
+    assert csv_path.read_bytes() == csv_bytes
+    cif.write_bytes(saved[1])
+    _completed(first, -7)
+    with pytest.raises(
+        ValueError, match="Incompatible existing refinement energies"
+    ):
+        calc.read_refinement(root)
+    assert csv_path.read_bytes() == csv_bytes
+    _candidate(root, "candidate-a", 4)
+    with pytest.raises(
+        ValueError, match="incompatible existing CRYSTAL input"
+    ):
+        calc.prepare_refinement(root)
+    with pytest.raises(
+        ValueError, match="incompatible existing CRYSTAL input"
+    ):
+        calc.read_refinement(root)
+    (root / "optimization_provenance.json").unlink()
+    with pytest.raises(ValueError, match="Missing calculator provenance"):
+        calc.prepare_refinement(root)
+    assert csv_path.read_bytes() == csv_bytes
+
+
+def test_flat_folder_analysis_protects_existing_summary(
+    tmp_path: Path,
+) -> None:
+    cif = _candidate(tmp_path, "first", 2)
+    analysis = AnalyzeStacking()
+    output = tmp_path / "results"
+    result = analysis.analyze_folder(cif.parent, output)
+    assert result.filename.tolist() == [cif.name]
+    assert result.ILD.tolist() == pytest.approx([3.5])
+    assert result.energy_eV.isna().all()
+    summary = output / "final_structures.csv"
+    original = summary.read_bytes()
+    with pytest.raises(FileNotFoundError, match="Missing energy CSV"):
+        analysis.analyze_folder(
+            cif.parent, output, energy_csv=tmp_path / "absent.csv"
+        )
+    energies = tmp_path / "energies.csv"
+    energies.write_text(
+        "structure,n_atoms,energy_eV,energy_eV_per_atom,energy_rel_eV_per_atom\nfirst,3,-6,-2,0\n"
+    )
+    with pytest.raises(ValueError, match="provenance"):
+        analysis.analyze_folder(cif.parent, output)
+    (tmp_path / "optimization_provenance.json").write_text(
+        '{"route":"ASE","calculator":"EMT","settings":{}}'
+    )
+    with pytest.raises(ValueError, match="atom count"):
+        analysis.analyze_folder(cif.parent, tmp_path / "new-results")
+    assert summary.read_bytes() == original

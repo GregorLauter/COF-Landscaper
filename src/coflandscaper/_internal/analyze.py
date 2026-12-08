@@ -261,6 +261,112 @@ class AnalyzeStacking:
         )
         return merged
 
+    def _structure_row(
+        self, input_file: str, energy: dict[str, float]
+    ) -> dict[str, str | float]:
+        """Join one verified structure's descriptors and optional energy fields."""
+        metrics = self._compute_metrics(input_file)
+        if (
+            energy
+            and "n_atoms" in metrics
+            and energy["n_atoms"] != metrics["n_atoms"]
+        ):
+            raise ValueError(
+                f"Energy table atom count differs from {input_file}."
+            )
+        return {"filename": Path(input_file).name, **metrics, **energy}
+
+    def _write_summary(
+        self, path: Path, rows: list[dict[str, float | str]]
+    ) -> None:
+        with path.open("w", newline="") as handle:
+            writer = csv.DictWriter(
+                handle, fieldnames=self._FINAL_STRUCT_FIELDS
+            )
+            writer.writeheader()
+            writer.writerows(rows)
+
+    def analyze_folder(
+        self,
+        input_folder: str | Path = "DFT/optimized",
+        output_folder: str | Path | None = None,
+        *,
+        energy_csv: str | Path | None = None,
+    ) -> pd.DataFrame:
+        """Analyze identified CIFs in a flat folder without assigning a stacking mode.
+
+        The optional energies.csv beside the input folder is joined by structure
+        stem. An explicit energy_csv must exist and have matching optimization
+        provenance. Without an energy table, only geometry is reported.
+        Returns the full table and saves final_structures.csv in the sibling
+        analysis/ directory, or in output_folder. Cells above two layers retain
+        their atom/layer counts and energies, with empty stacking descriptors.
+        """
+        folder = Path(input_folder)
+        output = (
+            Path(output_folder)
+            if output_folder is not None
+            else folder.parent / "analysis"
+        )
+        csv_path = (
+            Path(energy_csv)
+            if energy_csv is not None
+            else folder.parent / "energies.csv"
+        )
+        files = self._collect_cifs(folder)
+        energies = {}
+        provenance = _read_provenance(folder.parent, "optimization")
+        if csv_path.is_file() or energy_csv is not None:
+            if not csv_path.is_file():
+                raise FileNotFoundError(f"Missing energy CSV: {csv_path}")
+            if provenance is None or provenance != _read_provenance(
+                csv_path.parent, "optimization"
+            ):
+                raise ValueError(
+                    f"Missing or incompatible optimization provenance for {csv_path}."
+                )
+            _validate_energy_csv(csv_path, "structure")
+            table = pd.read_csv(
+                csv_path,
+                dtype={"structure": str},
+                keep_default_na=False,
+                float_precision="round_trip",
+            ).set_index("structure")
+            if table.index.has_duplicates or set(table.index) != {
+                Path(f).stem for f in files
+            }:
+                raise ValueError(
+                    f"Energy table {csv_path} does not match the supplied CIFs."
+                )
+            energies = table[list(_ENERGY_FIELDS)].to_dict(orient="index")
+        summary = output / "final_structures.csv"
+        if provenance is not None:
+            _check_stage(output, "analysis", provenance)
+        elif _read_provenance(output, "analysis") is not None:
+            raise ValueError(
+                f"Cannot replace verified analysis in {output} without source provenance."
+            )
+        rows = [
+            self._structure_row(f, energies.get(Path(f).stem, {}))
+            for f in files
+        ]
+        if summary.exists():
+            _validate_energy_csv(summary, "filename", "layers", "Stacking")
+            previous = pd.read_csv(summary, dtype=str, keep_default_na=False)
+            if (
+                previous["Stacking"].ne("").any()
+                or (not energies and previous["energy_eV"].ne("").any())
+                or not set(previous.filename) <= {Path(f).name for f in files}
+            ):
+                raise ValueError(
+                    f"Incompatible existing analysis in {summary}."
+                )
+        if provenance is not None:
+            _check_stage(output, "analysis", provenance, record=True)
+        output.mkdir(parents=True, exist_ok=True)
+        self._write_summary(summary, rows)
+        return pd.DataFrame(rows, columns=self._FINAL_STRUCT_FIELDS)
+
     def analyze(
         self,
         cof_name: str,
@@ -360,19 +466,10 @@ class AnalyzeStacking:
                 print(f"{label}:")
                 print(" ILD (Å)  ILS (Å)  Erel (eV/atom)")
             for input_file in files:
-                metrics = self._compute_metrics(input_file)
-                structure_name = os.path.splitext(
-                    os.path.basename(input_file)
-                )[0]
-                energy = energy_map.get((selected_mode, structure_name), {})
-                if (
-                    energy
-                    and "n_atoms" in metrics
-                    and energy["n_atoms"] != metrics["n_atoms"]
-                ):
-                    raise ValueError(
-                        f"Energy table atom count differs from {input_file}."
-                    )
+                energy = energy_map.get(
+                    (selected_mode, Path(input_file).stem), {}
+                )
+                metrics = self._structure_row(input_file, energy)
                 energy_rel = energy.get("energy_rel_eV_per_atom", float("nan"))
 
                 if print_values:
@@ -384,14 +481,7 @@ class AnalyzeStacking:
                         for k in ("ILD", "ILS")
                     )
                     print(f" {ild:>6}  {ils:>7}  {rel_display:>9}")
-                rows.append(
-                    {
-                        "Stacking": selected_mode,
-                        "filename": os.path.basename(input_file),
-                        **metrics,
-                        **energy,
-                    }
-                )
+                rows.append({"Stacking": selected_mode, **metrics})
 
         output_base_path.mkdir(parents=True, exist_ok=True)
         output_csv = output_base_path / "final_structures.csv"
@@ -404,13 +494,7 @@ class AnalyzeStacking:
 
         if provenance is not None:
             _check_stage(output_base_path, "analysis", provenance, record=True)
-        with open(output_csv, "w", newline="") as csvfile:
-            writer = csv.DictWriter(
-                csvfile,
-                fieldnames=self._FINAL_STRUCT_FIELDS,
-            )
-            writer.writeheader()
-            writer.writerows(merged_rows)
+        self._write_summary(output_csv, merged_rows)
         table = pd.DataFrame(
             rows, columns=["Stacking", "filename", "ILD", "ILS"]
         )

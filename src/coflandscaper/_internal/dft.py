@@ -16,6 +16,7 @@ import hashlib
 import re
 import warnings
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
@@ -34,9 +35,11 @@ from .site_identity import (
     write_sites,
 )
 from .utilities import (
+    _ENERGY_FIELDS,
     _check_stage,
     _normalize_energies,
     _opt_energy_path,
+    _read_provenance,
     _validate_energy_csv,
     optimization_layer_counts,
 )
@@ -515,10 +518,15 @@ class Crystal:
                     )
 
     def _job_input(
-        self, cif_path: Path, out_path: Path, target_layers: int | None
+        self,
+        cif_path: Path,
+        out_path: Path,
+        target_layers: int | None,
+        *,
+        require_identity: bool = False,
     ) -> str:
         """Prepare one input and reject an incompatible existing job before publication."""
-        atoms = read_sites(cif_path, p1=True)
+        atoms = read_sites(cif_path, p1=True, required=require_identity)
         if target_layers is not None:
             atoms = prepare_opt_layers(atoms, target_layers)
         labels = atoms.arrays.get(SITE_ID)
@@ -988,6 +996,201 @@ SHRINK
 {shrink}
 END"""
         super().__init__(post_block=post_block)
+
+    def _refinement_jobs(self, root: Path) -> dict[Path, Path]:
+        """Resolve candidates by filename and protect existing standalone results."""
+        source, jobs, optimized = (
+            root / "input",
+            root / "jobs",
+            root / "optimized",
+        )
+        if not source.is_dir():
+            raise FileNotFoundError(
+                f"Missing refinement input folder: {source}"
+            )
+        if (
+            len(
+                {
+                    p.resolve()
+                    for p in (source, jobs, optimized, root / "analysis")
+                }
+            )
+            != 4
+        ):
+            raise ValueError(
+                "Refinement input, jobs, optimized and analysis folders must be distinct."
+            )
+        cifs = sorted(
+            p
+            for p in source.iterdir()
+            if p.is_file() and p.suffix.lower() == ".cif"
+        )
+        if not cifs:
+            raise FileNotFoundError(
+                f"No CIFs in refinement input folder: {source}"
+            )
+        if any(p.stem in {".", ".."} for p in cifs) or len(
+            {p.stem.casefold() for p in cifs}
+        ) != len(cifs):
+            raise ValueError(
+                "Refinement input filenames must have distinct job names."
+            )
+        paths = {cif: jobs / cif.stem / f"{cif.stem}.d12" for cif in cifs}
+        submitted = set(paths.values())
+        old_jobs = set(jobs.glob("*/*.d12"))
+        outputs = {
+            p.with_suffix(".d12")
+            for p in jobs.glob("*/*.out")
+            if p.stem == p.parent.name
+        }
+        products = {
+            p.name for p in optimized.glob("*") if p.suffix.lower() == ".cif"
+        }
+        csv_path = root / "energies.csv"
+        _check_stage(root, "optimization", self._provenance)
+        if _read_provenance(root, "optimization") is None and (
+            old_jobs or outputs or products or csv_path.exists()
+        ):
+            raise ValueError(
+                f"Missing calculator provenance for existing refinement in {root}."
+            )
+        if (
+            old_jobs - submitted
+            or outputs - old_jobs
+            or products - {p.name for p in cifs}
+        ):
+            raise ValueError(
+                f"Stale or unmatched refinement jobs or CIFs in {root}. Use a fresh directory."
+            )
+        _validate_energy_csv(csv_path, "structure")
+        if csv_path.exists():
+            saved = pd.read_csv(
+                csv_path, dtype={"structure": str}, keep_default_na=False
+            )
+            saved_stems = set(saved.structure)
+            if (
+                set(saved.columns) != {"structure", *_ENERGY_FIELDS}
+                or saved.structure.duplicated().any()
+                or not saved_stems <= {c.stem for c in cifs}
+            ):
+                raise ValueError(
+                    f"Incompatible existing refinement table: {csv_path}"
+                )
+            products.update(c.name for c in cifs if c.stem in saved_stems)
+        if any(
+            not job.is_file()
+            for cif, job in paths.items()
+            if cif.name in products
+        ):
+            raise ValueError(
+                "Original CRYSTAL jobs are required for existing refinement results."
+            )
+        return paths
+
+    def prepare_refinement(self, root: str | Path = "DFT") -> list[Path]:
+        """Write one external CRYSTAL23 optimization job per identified CIF in root/input.
+
+        Each jobs/<stem>/<stem>.d12 retains the supplied layer count and the
+        settings on this CrystalOpt instance. Returns the input paths in filename
+        order. Identical jobs are reused. No external calculation is submitted.
+        """
+        base = Path(root)
+        jobs = self._refinement_jobs(base)
+        pending = {}
+        for cif, job in jobs.items():
+            content = self._job_input(cif, job, None, require_identity=True)
+            out = job.with_suffix(".out")
+            if out.is_file():
+                _check_job_echo(
+                    out.read_text(errors="replace").splitlines(),
+                    content.splitlines()[0],
+                )
+            if not job.exists():
+                pending[job] = content
+        _check_stage(base, "optimization", self._provenance, record=True)
+        for job, content in pending.items():
+            job.parent.mkdir(parents=True, exist_ok=True)
+            with job.open("x") as handle:
+                handle.write(content)
+        return list(jobs.values())
+
+    def read_refinement(self, root: str | Path = "DFT") -> Path:
+        """Publish authenticated final CIFs in optimized/ and return the energies.csv path.
+
+        Every input candidate must have a matching completed external job.
+        Relative energies reference the lowest eV/atom across all candidates.
+        A partial or incompatible batch leaves previous results untouched.
+        """
+        base = Path(root)
+        jobs = self._refinement_jobs(base)
+        destination = base / "optimized"
+        csv_path = base / "energies.csv"
+        rows = []
+        with TemporaryDirectory(dir=base) as work:
+            staging = Path(work)
+            for cif, job in jobs.items():
+                out = job.with_suffix(".out")
+                if not job.is_file() or not out.is_file():
+                    raise FileNotFoundError(
+                        f"Missing refinement input or output for {cif.name}: {job}, {out}"
+                    )
+                self._job_input(cif, job, None, require_identity=True)
+                text = out.read_text(errors="replace")
+                count = _job_atom_count(out, text)
+                energy = self._extract_energy_au(text)
+                if energy is None:
+                    raise ValueError(
+                        f"No completed CRYSTAL energy for {cif.name}: {out}"
+                    )
+                atoms = _extract_identified_geometry(text.splitlines(), job)
+                rows.append(
+                    {
+                        "structure": cif.stem,
+                        "n_atoms": count,
+                        "energy_eV": energy * HARTREE_TO_EV,
+                    }
+                )
+                staged = staging / cif.name
+                write_sites(staged, atoms)
+                existing = destination / cif.name
+                if existing.exists() and existing.read_text(
+                    encoding="latin-1"
+                ) != staged.read_text(encoding="latin-1"):
+                    raise ValueError(
+                        f"Incompatible existing optimized CIF: {existing}. Use a fresh directory."
+                    )
+
+            table = pd.DataFrame(rows).set_index("structure")
+            _normalize_energies(table)
+            update_csv = True
+            if csv_path.exists():
+                previous = pd.read_csv(
+                    csv_path,
+                    dtype={"structure": str},
+                    keep_default_na=False,
+                    float_precision="round_trip",
+                ).set_index("structure")
+                # A new candidate may change the minimum, but old results must agree
+                # when compared using the reference of the previous candidate set.
+                same_candidates = table.loc[previous.index].copy()
+                _normalize_energies(same_candidates)
+                if not np.array_equal(
+                    previous[list(_ENERGY_FIELDS)].to_numpy(),
+                    same_candidates[list(_ENERGY_FIELDS)].to_numpy(),
+                ):
+                    raise ValueError(
+                        f"Incompatible existing refinement energies: {csv_path}. Use a fresh directory."
+                    )
+                update_csv = len(previous) != len(table)
+            if update_csv:
+                table.to_csv(staging / "energies.csv")
+            destination.mkdir(exist_ok=True)
+            for cif in jobs:
+                if not (destination / cif.name).exists():
+                    (staging / cif.name).replace(destination / cif.name)
+            if update_csv:
+                (staging / "energies.csv").replace(csv_path)
+        return csv_path
 
     def generate_input(
         self,
