@@ -15,6 +15,8 @@ from __future__ import annotations
 import hashlib
 import re
 import warnings
+from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -35,6 +37,7 @@ from .site_identity import (
     write_sites,
 )
 from .utilities import (
+    _CRYSTAL_STATUS_FIELDS,
     _ENERGY_FIELDS,
     _check_stage,
     _normalize_energies,
@@ -365,6 +368,32 @@ def _job_atom_count(out_path: Path, text: str) -> int:
     return parents * layers
 
 
+def _check_same_geometry(first: Atoms, second: Atoms) -> None:
+    """Compare indexed periodic geometries at CRYSTAL output precision."""
+    if not np.array_equal(first.numbers, second.numbers) or not np.allclose(
+        first.cell.cellpar(), second.cell.cellpar(), atol=2e-6, rtol=0
+    ):
+        raise ValueError("Inconsistent CRYSTAL cells or indexed species.")
+    delta = first.get_scaled_positions(
+        wrap=False
+    ) - second.get_scaled_positions(wrap=False)
+    if not np.allclose(delta - np.rint(delta), 0, atol=1e-7, rtol=0):
+        raise ValueError(
+            "Inconsistent indexed positions in CRYSTAL geometry tables."
+        )
+
+
+def _final_geometry(final: list[str]) -> Atoms | None:
+    """Read and cross-check the two supported final P1 geometry tables."""
+    atoms = _parse_primary_structure(final)
+    fractional = _parse_fallback_structure(final)
+    if atoms is None:
+        atoms = fractional
+    elif fractional is not None:
+        _check_same_geometry(atoms, fractional)
+    return atoms
+
+
 def _extract_identified_geometry(lines: list[str], job: Path) -> Atoms:
     """Authenticate the submitted input, initial numbered geometry and final serials."""
     source, parents, layers = _identified_job(job)
@@ -400,25 +429,7 @@ def _extract_identified_geometry(lines: list[str], job: Path) -> Atoms:
         raise ValueError(
             "Initial CRYSTAL coordinates differ from input at the printed indices."
         )
-    final = lines[end:]
-    atoms = _parse_primary_structure(final)
-    fractional = _parse_fallback_structure(final)
-    if atoms is None:
-        atoms = fractional
-    elif fractional is not None:
-        if not np.array_equal(
-            atoms.numbers, fractional.numbers
-        ) or not np.allclose(
-            atoms.cell.cellpar(), fractional.cell.cellpar(), atol=2e-6, rtol=0
-        ):
-            raise ValueError("Inconsistent final CRYSTAL geometry tables.")
-        diff = atoms.get_scaled_positions(
-            wrap=False
-        ) - fractional.get_scaled_positions(wrap=False)
-        if not np.allclose(diff - np.rint(diff), 0, atol=1e-7, rtol=0):
-            raise ValueError(
-                "Inconsistent indexed positions in final CRYSTAL geometry tables."
-            )
+    atoms = _final_geometry(lines[end:])
     if atoms is None or not np.array_equal(atoms.numbers, initial.numbers):
         raise ValueError(
             "Missing or inconsistent final CRYSTAL indices or elements."
@@ -495,6 +506,14 @@ class Crystal:
 
     def _check_jobs(self, root: Path, stage: str) -> None:
         _check_stage(root, stage, self._provenance)
+        if stage == "optimization":
+            for table in root.glob("*_opt_energies.csv"):
+                _validate_energy_csv(
+                    table,
+                    "structure",
+                    "stacking_mode",
+                    *_CRYSTAL_STATUS_FIELDS,
+                )
         for mode in ("incl", "serr"):
             folder = root / mode
             for job in (*folder.glob("*.d12"), *folder.glob("*/*.d12")):
@@ -912,12 +931,227 @@ END"""
         return csv_paths
 
 
+@dataclass
+class _OptimizationResult:
+    """The CRYSTAL geometry outcome and the independent program exit."""
+
+    optimization_status: str
+    stop_reason: str
+    program_status: str
+    energy: float | None = None
+    atoms: Atoms | None = None
+
+
+_NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?"
+_POINT = re.compile(
+    r"^\s*(?:COORDINATE AND CELL|COORDINATE|CELL|GEOMETRY) OPTIMIZATION - POINT\s+(\d+)\s*$",
+    re.MULTILINE,
+)
+_END = re.compile(
+    rf"^\s*\* OPT END - (CONVERGED|FAILED)\s*\* E\(AU\):\s*({_NUMBER})\s+POINTS\s+(\d+)\s+\*\s*$",
+    re.MULTILINE,
+)
+_TIMING = rf"T+\s+END\s+TELAPSE\s+{_NUMBER}\s+TCPU\s+{_NUMBER}"
+_DATE = r"E+\s+TERMINATION\s+DATE\s+\d{1,2}\s+\d{1,2}\s+\d{4}\s+TIME\s+\d{1,2}:\d{2}:\d{2}(?:\.\d+)?"
+_SCF_FAILURE = "SCF FAILED - OPTGEOM STOP"
+_GEOMETRY_FAILURE = "ERROR **** f90main **** GEOMETRY OPTIMIZATION FAILED"
+
+
+def _opt_outcome(
+    block: str, point: int, verdict: str, program: str, limits: set[int]
+) -> tuple[str, str]:
+    """Interpret only the convergence tests at the terminal optimization point."""
+    checks = re.findall(
+        rf"^[ \t]*(MAX GRADIENT|RMS GRADIENT|MAX DISPLAC\.|RMS DISPLAC\.)\s+{_NUMBER}\s+THRESHOLD\s+{_NUMBER}\s+CONVERGED (YES|NO)[ \t]*$",
+        block,
+        re.MULTILINE,
+    )
+    gradients = [("MAX GRADIENT", "YES"), ("RMS GRADIENT", "YES")]
+    labels = ["MAX GRADIENT", "RMS GRADIENT", "MAX DISPLAC.", "RMS DISPLAC."]
+    tests = re.findall(
+        r"CONVERGENCE TESTS (SATISFIED|NOT SATISFIED|UNSATISFIED) AFTER\s+(\d+) ENERGY AND GRADIENT CALCULATIONS",
+        block,
+    )
+    outcome_at = block.find("CONVERGENCE TESTS ")
+    if outcome_at != -1 and "THRESHOLD" in block[outcome_at:]:
+        return "unknown", "convergence summary precedes the terminal tests"
+    satisfied = tests == [("SATISFIED", str(point))]
+    stagnation = "NO CHANGE IN ENERGY FOR" in block
+    if verdict == "CONVERGED" and program == "completed":
+        if stagnation:
+            if (
+                block.index("NO CHANGE IN ENERGY FOR") < outcome_at
+                and re.search(
+                    r"CONVERGENCE ON GRADIENT - NO CHANGE IN ENERGY FOR\s+2 STEPS",
+                    block,
+                )
+                and checks == gradients
+                and satisfied
+            ):
+                return "unconverged", "energy_stagnation"
+        elif checks == [(key, "YES") for key in labels] and satisfied:
+            return "converged", "four_tests"
+        elif (
+            point == 1
+            and checks == gradients
+            and not tests
+            and re.search(
+                r"CONVERGENCE ON GRADIENTS SATISFIED AFTER THE FIRST OPTIMIZATION CYCLE\s+GEOMETRY OPTIMIZATION STOPPED",
+                block,
+            )
+        ):
+            return "converged", "first_point_gradient"
+    if (
+        verdict == "FAILED"
+        and program == "failed"
+        and not stagnation
+        and limits == {point}
+        and tests == [("UNSATISFIED", str(point))]
+        and [key for key, _ in checks] == labels
+        and any(v == "NO" for _, v in checks)
+    ):
+        return "unconverged", "max_geometry_cycles"
+    return "unknown", "unsupported or contradictory terminal convergence tests"
+
+
+def _printed_energies_agree(left: str, right: str) -> bool:
+    """Check overlap of the two rounding intervals printed by CRYSTAL."""
+    a, b = Decimal(left), Decimal(right)
+    half_width = (
+        Decimal(1).scaleb(int(a.as_tuple().exponent))
+        + Decimal(1).scaleb(int(b.as_tuple().exponent))
+    ) / 2
+    return abs(a - b) <= half_width
+
+
+def _terminal_optimization(
+    text: str, job: Path | None = None
+) -> _OptimizationResult:
+    """Read the terminal point, its geometry and its exit as one result."""
+    text = text.rstrip()
+    tail = text.rsplit("\n", 2)[-2:]
+    errors = re.findall(r"^[ \t]*ERROR \*{4} [^\n]+", text, re.MULTILINE)
+    err_footer = re.fullmatch(
+        rf"T+\s+ERR\s+TELAPSE\s+{_NUMBER}\s+TCPU\s+{_NUMBER}", tail[-1].strip()
+    )
+    if errors or err_footer:
+        program = "failed"
+    elif (
+        len(tail) == 2
+        and re.fullmatch(_TIMING, tail[0].strip())
+        and re.fullmatch(_DATE, tail[1].strip())
+    ):
+        program = "completed"
+    else:
+        program = "incomplete"
+
+    def unknown(reason: str) -> _OptimizationResult:
+        return _OptimizationResult("unknown", reason, program)
+
+    if _SCF_FAILURE in text or "SCF ENDED - TOO MANY CYCLES" in text:
+        return unknown("SCF failure")
+    if program == "incomplete":
+        return unknown("missing terminal program footer")
+    # A wrapper may append another invocation to the same file. Never combine them.
+    if re.search(
+        r"(?m)^[ \t]*(?:E+ TERMINATION\s+DATE|T+\s+ERR\s+TELAPSE)",
+        text.rpartition("\n")[0],
+    ):
+        return unknown("multiple or contradictory program exits")
+    if program == "failed" and not (
+        len(errors) == 1
+        and errors[0].strip() == _GEOMETRY_FAILURE
+        and err_footer
+    ):
+        return unknown("unverified abnormal program termination")
+
+    ends = list(_END.finditer(text))
+    if len(ends) != 1 or text.count("OPT END -") != 1:
+        return unknown("missing or ambiguous terminal OPT END")
+    end = ends[0]
+    verdict, energy, point_text = end.groups()
+    if not np.isfinite(float(energy)):
+        return unknown("non-finite terminal energy")
+    point = int(point_text)
+    before, after = text[: end.start()], text[end.end() :]
+    points = list(_POINT.finditer(before))
+    if not points or int(points[-1][1]) != point or point < 1:
+        return unknown(
+            "OPT END point differs from the terminal optimization point"
+        )
+    block = before[points[-1].end() :]
+    if (
+        "STEP REJECTED" in block
+        or "FINALRUN OPTION: RE-STARTING OPTIMIZATION" in block
+        or re.search(
+            r"OPTIMIZATION - POINT|FINALRUN OPTION:|TOTAL ENERGY|SCF ENDED",
+            after,
+        )
+        or after.count("FINAL OPTIMIZED GEOMETRY") != 1
+        or "FINAL OPTIMIZED GEOMETRY" in before
+    ):
+        return unknown(
+            "unverified or superseded terminal energy-geometry pair"
+        )
+    if (
+        program == "failed"
+        and _GEOMETRY_FAILURE
+        not in after.split("FINAL OPTIMIZED GEOMETRY", 1)[1]
+    ):
+        return unknown("geometry error outside the terminal outcome")
+    limits = {
+        int(n)
+        for n in re.findall(r"MAXIMUM ALLOWED NUMBER OF STEPS\s+(\d+)", before)
+    }
+    status, reason = _opt_outcome(block, point, verdict, program, limits)
+    if status == "unknown":
+        return unknown(reason)
+
+    # At point one the SCF energy precedes the dispersion/GCP-corrected total.
+    # Use the latter solely as a cross-check, never as the optimization result.
+    label = (
+        r"TOTAL ENERGY \+ DISP \+ GCP \(AU\)"
+        if "TOTAL ENERGY + DISP + GCP" in block
+        else r"TOTAL ENERGY\(DFT\)\(AU\)\(\s*\d+\)"
+    )
+    step_energy = re.findall(
+        rf"^[ \t]*{label}[ \t]+({_NUMBER})(?=\s|$)", block, re.MULTILINE
+    )
+    if ("TOTAL ENERGY" in block and len(step_energy) != 1) or (
+        step_energy and not _printed_energies_agree(energy, step_energy[0])
+    ):
+        return unknown(
+            "terminal point energy differs from OPT END or is ambiguous"
+        )
+    final_lines = after.split("FINAL OPTIMIZED GEOMETRY", 1)[1].splitlines()
+    try:
+        atoms = (
+            _extract_identified_geometry(text.splitlines(), job)
+            if job is not None
+            else _final_geometry(final_lines)
+        )
+        point_lines = block.splitlines()
+        if (
+            point == 1
+            and len(points) == 1
+            and "LATTICE PARAMETERS (ANGSTROMS AND DEGREES)" not in block
+        ):
+            point_lines = before[: points[0].start()].splitlines()
+        reference = _parse_fallback_structure(point_lines)
+        if atoms is None or reference is None:
+            return unknown("missing terminal point or final geometry")
+        _check_same_geometry(reference, atoms)
+    except (IndexError, ValueError) as exc:
+        return unknown(str(exc))
+    return _OptimizationResult(status, reason, program, float(energy), atoms)
+
+
 class CrystalOpt(Crystal):
     """Generate and parse CRYSTAL geometry optimizations.
 
     ``CrystalOpt`` prepares CRYSTAL geometry-optimization input files, extracts
-    converged optimized energies, and reconstructs optimized CIF structures from
-    completed CRYSTAL outputs.
+    verified terminal energies and CIFs, and reports geometry convergence and
+    program termination independently.
 
     Optimisation energies are normalised by the verified atom count in the
     matching submitted CLSTACK1 geometry.
@@ -929,36 +1163,28 @@ class CrystalOpt(Crystal):
     _stage = "optimization"
 
     def _extract_energy_au(self, text: str) -> float | None:
-        """Extract final converged total energy from CRYSTAL output text.
+        """Return the verified terminal OPT END energy, including eligible nonconverged results."""
+        return _terminal_optimization(text).energy
 
-        Args:
-            text: Full `.out` text content.
-
-        Returns:
-            Converged energy in Hartree, or `None` when not found.
-        """
-        lines = text.splitlines()
-        if len(lines) < 2:
-            return None
-        if "TELAPSE" not in lines[-2]:
-            return None
-
-        energy_label = "TOTAL ENERGY + DISP + GCP (AU)"
-        num_re = re.compile(r"([-+]?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?)")
-        last_val: float | None = None
-
-        for i, line in enumerate(lines):
-            if energy_label in line:
-                tail = line.split(energy_label, 1)[1]
-                m = num_re.search(tail)
-                if m:
-                    last_val = float(m.group(1))
-                elif i + 1 < len(lines):
-                    m2 = num_re.search(lines[i + 1])
-                    if m2:
-                        last_val = float(m2.group(1))
-
-        return last_val
+    def _read_result(self, out: Path) -> tuple[Atoms, dict[str, str | float]]:
+        """Authenticate the job and require an eligible terminal energy and structure."""
+        job = out.with_suffix(".d12")
+        title = self._check_job_settings(job)
+        text = out.read_text(errors="replace")
+        _check_job_echo(text.splitlines(), title)
+        result = _terminal_optimization(text, job)
+        if result.energy is None or result.atoms is None:
+            raise ValueError(
+                f"{out}: {result.optimization_status} ({result.program_status}): {result.stop_reason}"
+            )
+        return result.atoms, {
+            "structure": out.stem,
+            "n_atoms": len(result.atoms),
+            "energy_eV": result.energy * HARTREE_TO_EV,
+            "optimization_status": result.optimization_status,
+            "stop_reason": result.stop_reason,
+            "program_status": result.program_status,
+        }
 
     def __init__(
         self,
@@ -1062,14 +1288,15 @@ END"""
             raise ValueError(
                 f"Stale or unmatched refinement jobs or CIFs in {root}. Use a fresh directory."
             )
-        _validate_energy_csv(csv_path, "structure")
+        _validate_energy_csv(csv_path, "structure", *_CRYSTAL_STATUS_FIELDS)
         if csv_path.exists():
             saved = pd.read_csv(
                 csv_path, dtype={"structure": str}, keep_default_na=False
             )
             saved_stems = set(saved.structure)
             if (
-                set(saved.columns) != {"structure", *_ENERGY_FIELDS}
+                set(saved.columns)
+                != {"structure", *_ENERGY_FIELDS, *_CRYSTAL_STATUS_FIELDS}
                 or saved.structure.duplicated().any()
                 or not saved_stems <= {c.stem for c in cifs}
             ):
@@ -1135,21 +1362,8 @@ END"""
                         f"Missing refinement input or output for {cif.name}: {job}, {out}"
                     )
                 self._job_input(cif, job, None, require_identity=True)
-                text = out.read_text(errors="replace")
-                count = _job_atom_count(out, text)
-                energy = self._extract_energy_au(text)
-                if energy is None:
-                    raise ValueError(
-                        f"No completed CRYSTAL energy for {cif.name}: {out}"
-                    )
-                atoms = _extract_identified_geometry(text.splitlines(), job)
-                rows.append(
-                    {
-                        "structure": cif.stem,
-                        "n_atoms": count,
-                        "energy_eV": energy * HARTREE_TO_EV,
-                    }
-                )
+                atoms, row = self._read_result(out)
+                rows.append(row)
                 staged = staging / cif.name
                 write_sites(staged, atoms)
                 existing = destination / cif.name
@@ -1174,16 +1388,20 @@ END"""
                 # when compared using the reference of the previous candidate set.
                 same_candidates = table.loc[previous.index].copy()
                 _normalize_energies(same_candidates)
+                fields = [*_ENERGY_FIELDS, *_CRYSTAL_STATUS_FIELDS]
                 if not np.array_equal(
-                    previous[list(_ENERGY_FIELDS)].to_numpy(),
-                    same_candidates[list(_ENERGY_FIELDS)].to_numpy(),
+                    previous[fields].to_numpy(),
+                    same_candidates[fields].to_numpy(),
                 ):
                     raise ValueError(
                         f"Incompatible existing refinement energies: {csv_path}. Use a fresh directory."
                     )
                 update_csv = len(previous) != len(table)
             if update_csv:
-                table.to_csv(staging / "energies.csv")
+                table.to_csv(
+                    staging / "energies.csv",
+                    columns=[*_ENERGY_FIELDS, *_CRYSTAL_STATUS_FIELDS],
+                )
             destination.mkdir(exist_ok=True)
             for cif in jobs:
                 if not (destination / cif.name).exists():
@@ -1288,6 +1506,12 @@ END"""
         )
 
         energies_csv_path = _opt_energy_path(csv_dir, cof_name)
+        _validate_energy_csv(
+            energies_csv_path,
+            "structure",
+            "stacking_mode",
+            *_CRYSTAL_STATUS_FIELDS,
+        )
 
         self._check_jobs(input_path.parent, "optimization")
         _check_stage(csv_dir, "optimization", self._provenance)
@@ -1295,14 +1519,11 @@ END"""
         failed = []
         for out_path in out_files:
             try:
-                text = out_path.read_text(errors="ignore")
-                energy_au = self._extract_energy_au(text)
-                if energy_au is None:
-                    raise ValueError("Energy not found or not converged")
+                _, row = self._read_result(out_path)
             except Exception as exc:
                 failed.append((str(out_path), repr(exc)))
                 continue
-            rows.append(self._energy_row(out_path, text, energy_au, mode_tag))
+            rows.append({**row, "stacking_mode": mode_tag})
 
         if not rows:
             raise RuntimeError(
@@ -1319,18 +1540,6 @@ END"""
             print("Total failed:", len(failed))
 
         return energies_csv_path
-
-    def _energy_row(
-        self, out_path: Path, text: str, energy_au: float, mode: str
-    ) -> dict[str, str | float]:
-        """Retain the total and verified atom count for the combined reference."""
-        self._check_job_settings(out_path.with_suffix(".d12"))
-        return {
-            "structure": out_path.stem,
-            "stacking_mode": mode,
-            "n_atoms": _job_atom_count(out_path, text),
-            "energy_eV": energy_au * HARTREE_TO_EV,
-        }
 
     def _collect_out_files(self, input_paths: list[Path]) -> list[Path]:
         """Collect valid CRYSTAL .out files from one or more folders.
@@ -1404,6 +1613,12 @@ END"""
             output_base_folder or f"{cof_name}/4_{cof_name}_optimization"
         )
         energies_csv_path = _opt_energy_path(csv_dir, cof_name)
+        _validate_energy_csv(
+            energies_csv_path,
+            "structure",
+            "stacking_mode",
+            *_CRYSTAL_STATUS_FIELDS,
+        )
 
         self._check_jobs(Path(input_base_folder), "optimization")
         _check_stage(csv_dir, "optimization", self._provenance)
@@ -1411,14 +1626,11 @@ END"""
         failed = []
         for mode_tag, out_path in jobs:
             try:
-                text = out_path.read_text(errors="ignore")
-                energy_au = self._extract_energy_au(text)
-                if energy_au is None:
-                    raise ValueError("Energy not found or not converged")
+                _, row = self._read_result(out_path)
             except Exception as exc:
                 failed.append((str(out_path), repr(exc)))
                 continue
-            rows.append(self._energy_row(out_path, text, energy_au, mode_tag))
+            rows.append({**row, "stacking_mode": mode_tag})
 
         if not rows:
             raise RuntimeError(
@@ -1459,7 +1671,16 @@ END"""
         _check_stage(
             path.parent, "optimization", self._provenance, record=True
         )
-        new.to_csv(path, index=False)
+        new.to_csv(
+            path,
+            index=False,
+            columns=[
+                "structure",
+                "stacking_mode",
+                *_ENERGY_FIELDS,
+                *_CRYSTAL_STATUS_FIELDS,
+            ],
+        )
 
     def extract_structures(
         self,
@@ -1487,66 +1708,70 @@ END"""
             ValueError: If the submitted geometry, atom indices, or their stacking
                 identities cannot be verified against the output.
         """
-        input_path = Path(input_folder)
-        if not input_path.exists():
-            raise FileNotFoundError(f"Input folder not found: {input_path}")
-
-        out_files: list[Path] = []
-        for out_path in sorted(input_path.rglob("*.out")):
-            if out_path.name.lower().startswith("slurm"):
-                continue
-            if out_path.parent == input_path:
-                out_files.append(out_path)
-                continue
-            if out_path.stem == out_path.parent.name:
-                out_files.append(out_path)
-
-        if not out_files:
-            raise FileNotFoundError(
-                f"No valid .out files found in: {input_path.resolve()} (expected system_name.out)"
-            )
-
-        out_dir = Path(output_folder) if output_folder else input_path
-        root = out_dir.parent if out_dir.name in {"incl", "serr"} else out_dir
-        if input_path.name in {"incl", "serr"}:
-            self._check_jobs(input_path.parent, "optimization")
-        _check_stage(
-            root, "optimization", self._provenance, flat_cifs=root == out_dir
+        source = Path(input_folder)
+        return self._extract_folders(
+            [(source, Path(output_folder) if output_folder else source)]
         )
+
+    def _extract_folders(self, folders: list[tuple[Path, Path]]) -> list[Path]:
+        """Validate all requested modes before publishing any of their CIFs."""
         pending: dict[Path, Atoms] = {}
-        for out_path in out_files:
-            self._check_job_settings(out_path.with_suffix(".d12"))
-            text = out_path.read_text(errors="ignore")
-            lines = text.splitlines()
-            structure = _extract_identified_geometry(
-                lines, out_path.with_suffix(".d12")
-            )
-
-            out_cif = out_dir / f"{out_path.stem}.cif"
-            check_existing_layers(out_cif, layer_count(structure))
-            if (
-                out_cif.parent == input_path
-                and out_cif.exists()
-                and root == out_dir
-                and (
-                    input_path / out_path.stem / (out_path.stem + ".d12")
-                ).is_file()
-            ):
-                raise ValueError(
-                    f"Cannot replace a possible input CIF at {out_cif}. Choose a separate output_folder."
+        for input_path, out_dir in folders:
+            if not input_path.exists():
+                raise FileNotFoundError(
+                    f"Input folder not found: {input_path}"
                 )
-            if out_cif in pending:
-                raise ValueError(f"Duplicate CRYSTAL output for {out_cif}.")
-            pending[out_cif] = structure
+            out_files = self._collect_out_files([input_path])
+            if not out_files:
+                raise FileNotFoundError(
+                    f"No valid .out files found in: {input_path.resolve()} (expected system_name.out)"
+                )
 
-        _check_stage(
-            root,
-            "optimization",
-            self._provenance,
-            record=True,
-            flat_cifs=root == out_dir,
-        )
-        out_dir.mkdir(parents=True, exist_ok=True)
+            root = (
+                out_dir.parent if out_dir.name in {"incl", "serr"} else out_dir
+            )
+            if input_path.name in {"incl", "serr"}:
+                self._check_jobs(input_path.parent, "optimization")
+            _check_stage(
+                root,
+                "optimization",
+                self._provenance,
+                flat_cifs=root == out_dir,
+            )
+            for out_path in out_files:
+                structure, _ = self._read_result(out_path)
+
+                out_cif = out_dir / f"{out_path.stem}.cif"
+                check_existing_layers(out_cif, layer_count(structure))
+                if (
+                    out_cif.parent == input_path
+                    and out_cif.exists()
+                    and root == out_dir
+                    and (
+                        input_path / out_path.stem / (out_path.stem + ".d12")
+                    ).is_file()
+                ):
+                    raise ValueError(
+                        f"Cannot replace a possible input CIF at {out_cif}. Choose a separate output_folder."
+                    )
+                if out_cif in pending:
+                    raise ValueError(
+                        f"Duplicate CRYSTAL output for {out_cif}."
+                    )
+                pending[out_cif] = structure
+
+        for _, out_dir in folders:
+            root = (
+                out_dir.parent if out_dir.name in {"incl", "serr"} else out_dir
+            )
+            _check_stage(
+                root,
+                "optimization",
+                self._provenance,
+                record=True,
+                flat_cifs=root == out_dir,
+            )
+            out_dir.mkdir(parents=True, exist_ok=True)
         for out_cif, structure in pending.items():
             write_sites(out_cif, structure)
         return list(pending)
@@ -1582,13 +1807,12 @@ END"""
         if output_base_folder is None:
             output_base_folder = input_base_folder
 
-        outputs: list[Path] = []
-        for folder in get_mode_folders(cof_name, mode):
-            mode_tag = Path(folder).name
-            outputs.extend(
-                self.extract_structures(
-                    input_folder=f"{input_base_folder}/{mode_tag}",
-                    output_folder=f"{output_base_folder}/{mode_tag}",
+        return self._extract_folders(
+            [
+                (
+                    Path(input_base_folder) / Path(folder).name,
+                    Path(output_base_folder) / Path(folder).name,
                 )
-            )
-        return outputs
+                for folder in get_mode_folders(cof_name, mode)
+            ]
+        )

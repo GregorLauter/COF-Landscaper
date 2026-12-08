@@ -32,6 +32,7 @@ from .site_identity import (
 )
 from .stacking_descriptors import DETAIL_FIELDS, stacking_metrics
 from .utilities import (
+    _CRYSTAL_STATUS_FIELDS,
     _ENERGY_FIELDS,
     _check_stage,
     _in_notebook,
@@ -169,7 +170,7 @@ class AnalyzeStacking:
         self,
         cof_name: str,
         input_base_path: Path,
-    ) -> dict[tuple[str, str], dict[str, float]]:
+    ) -> dict[tuple[str, str], dict[str, float | str]]:
         """Load per-structure per-mode energies from optimization CSV.
 
         Args:
@@ -183,6 +184,13 @@ class AnalyzeStacking:
         if not csv_path.exists():
             return {}
 
+        provenance = _read_provenance(input_base_path, "optimization") or {}
+        fields = (
+            _CRYSTAL_STATUS_FIELDS
+            if provenance.get("route") == "CRYSTAL23"
+            else ()
+        )
+        _validate_energy_csv(csv_path, "structure", "stacking_mode", *fields)
         energies = {}
         with csv_path.open(newline="") as handle:
             for row in csv.DictReader(handle):
@@ -192,6 +200,7 @@ class AnalyzeStacking:
                     continue
                 try:
                     energies[mode, structure] = {
+                        **{key: row[key] for key in fields},
                         "n_atoms": int(row["n_atoms"]),
                         **{key: float(row[key]) for key in _ENERGY_FIELDS[1:]},
                     }
@@ -203,7 +212,8 @@ class AnalyzeStacking:
         self,
         output_csv: Path,
         new_rows: list[dict[str, float | str]],
-        energy_map: dict[tuple[str, str], dict[str, float]],
+        energy_map: dict[tuple[str, str], dict[str, float | str]],
+        status_fields: tuple[str, ...] = (),
     ) -> list[dict[str, float | str]]:
         """Merge new analysis rows with existing CSV rows by stacking mode.
 
@@ -223,7 +233,9 @@ class AnalyzeStacking:
 
         preserved: list[dict[str, float | str]] = []
         if output_csv.exists():
-            _validate_energy_csv(output_csv, "Stacking", "filename", "layers")
+            _validate_energy_csv(
+                output_csv, "Stacking", "filename", "layers", *status_fields
+            )
             with output_csv.open(newline="") as handle:
                 reader = csv.DictReader(handle)
                 for row in reader:
@@ -248,7 +260,10 @@ class AnalyzeStacking:
                     preserved.append(
                         {
                             field: row.get(field, "")
-                            for field in self._FINAL_STRUCT_FIELDS
+                            for field in (
+                                *self._FINAL_STRUCT_FIELDS,
+                                *status_fields,
+                            )
                         }
                     )
 
@@ -262,7 +277,7 @@ class AnalyzeStacking:
         return merged
 
     def _structure_row(
-        self, input_file: str, energy: dict[str, float]
+        self, input_file: str, energy: dict[str, float | str]
     ) -> dict[str, str | float]:
         """Join one verified structure's descriptors and optional energy fields."""
         metrics = self._compute_metrics(input_file)
@@ -277,11 +292,14 @@ class AnalyzeStacking:
         return {"filename": Path(input_file).name, **metrics, **energy}
 
     def _write_summary(
-        self, path: Path, rows: list[dict[str, float | str]]
+        self,
+        path: Path,
+        rows: list[dict[str, float | str]],
+        status_fields: tuple[str, ...] = (),
     ) -> None:
         with path.open("w", newline="") as handle:
             writer = csv.DictWriter(
-                handle, fieldnames=self._FINAL_STRUCT_FIELDS
+                handle, fieldnames=[*self._FINAL_STRUCT_FIELDS, *status_fields]
             )
             writer.writeheader()
             writer.writerows(rows)
@@ -316,6 +334,11 @@ class AnalyzeStacking:
         files = self._collect_cifs(folder)
         energies = {}
         provenance = _read_provenance(folder.parent, "optimization")
+        status_fields = (
+            _CRYSTAL_STATUS_FIELDS
+            if provenance and provenance["route"] == "CRYSTAL23"
+            else ()
+        )
         if csv_path.is_file() or energy_csv is not None:
             if not csv_path.is_file():
                 raise FileNotFoundError(f"Missing energy CSV: {csv_path}")
@@ -325,7 +348,7 @@ class AnalyzeStacking:
                 raise ValueError(
                     f"Missing or incompatible optimization provenance for {csv_path}."
                 )
-            _validate_energy_csv(csv_path, "structure")
+            _validate_energy_csv(csv_path, "structure", *status_fields)
             table = pd.read_csv(
                 csv_path,
                 dtype={"structure": str},
@@ -338,7 +361,9 @@ class AnalyzeStacking:
                 raise ValueError(
                     f"Energy table {csv_path} does not match the supplied CIFs."
                 )
-            energies = table[list(_ENERGY_FIELDS)].to_dict(orient="index")
+            energies = table[[*_ENERGY_FIELDS, *status_fields]].to_dict(
+                orient="index"
+            )
         summary = output / "final_structures.csv"
         if provenance is not None:
             _check_stage(output, "analysis", provenance)
@@ -351,7 +376,9 @@ class AnalyzeStacking:
             for f in files
         ]
         if summary.exists():
-            _validate_energy_csv(summary, "filename", "layers", "Stacking")
+            _validate_energy_csv(
+                summary, "filename", "layers", "Stacking", *status_fields
+            )
             previous = pd.read_csv(summary, dtype=str, keep_default_na=False)
             if (
                 previous["Stacking"].ne("").any()
@@ -364,8 +391,10 @@ class AnalyzeStacking:
         if provenance is not None:
             _check_stage(output, "analysis", provenance, record=True)
         output.mkdir(parents=True, exist_ok=True)
-        self._write_summary(summary, rows)
-        return pd.DataFrame(rows, columns=self._FINAL_STRUCT_FIELDS)
+        self._write_summary(summary, rows, status_fields)
+        return pd.DataFrame(
+            rows, columns=[*self._FINAL_STRUCT_FIELDS, *status_fields]
+        )
 
     def analyze(
         self,
@@ -470,7 +499,9 @@ class AnalyzeStacking:
                     (selected_mode, Path(input_file).stem), {}
                 )
                 metrics = self._structure_row(input_file, energy)
-                energy_rel = energy.get("energy_rel_eV_per_atom", float("nan"))
+                energy_rel = float(
+                    energy.get("energy_rel_eV_per_atom", float("nan"))
+                )
 
                 if print_values:
                     rel_display = (
@@ -486,15 +517,21 @@ class AnalyzeStacking:
         output_base_path.mkdir(parents=True, exist_ok=True)
         output_csv = output_base_path / "final_structures.csv"
 
+        status_fields = (
+            _CRYSTAL_STATUS_FIELDS
+            if provenance and provenance["route"] == "CRYSTAL23"
+            else ()
+        )
         merged_rows = self._merge_existing_rows(
             output_csv=output_csv,
             new_rows=rows,
             energy_map=energy_map,
+            status_fields=status_fields,
         )
 
         if provenance is not None:
             _check_stage(output_base_path, "analysis", provenance, record=True)
-        self._write_summary(output_csv, merged_rows)
+        self._write_summary(output_csv, merged_rows, status_fields)
         table = pd.DataFrame(
             rows, columns=["Stacking", "filename", "ILD", "ILS"]
         )

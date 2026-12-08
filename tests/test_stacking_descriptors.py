@@ -262,17 +262,26 @@ def test_multilayer_analysis_view_and_pxrd(tmp_path, monkeypatch) -> None:
         '{"route":"CRYSTAL23","calculator":"CRYSTAL23","settings":{"post_block":"fixture"}}'
     )
     table = base / "demo_opt_energies.csv"
-    header = "structure,stacking_mode,n_atoms,energy_eV,energy_eV_per_atom,energy_rel_eV_per_atom\n"
-    table.write_text(header + "sample,incl,8,-16,-2,0\n")
+    header = (
+        "structure,stacking_mode,n_atoms,energy_eV,energy_eV_per_atom,energy_rel_eV_per_atom,"
+        "optimization_status,stop_reason,program_status\n"
+    )
+    table.write_text(
+        header + "sample,incl,8,-16,-2,0,converged,four_tests,completed\n"
+    )
     analyze = cl.AnalyzeStacking().analyze
     assert analyze("demo", "incl").ILD.tolist() == ["3.50"]
     write_sites(cif, prepare_opt_layers(a, 4))
-    table.write_text(header + "sample,incl,16,-32,-2,0\n")
+    table.write_text(
+        header
+        + "sample,incl,16,-32,-2,0,unconverged,max_geometry_cycles,failed\n"
+    )
     with pytest.warns(UserWarning, match="sample.cif: 4 layers"):
         result = analyze("demo", "incl", print_values=True)
     assert result.ILD.tolist() == result.ILS.tolist() == [""]
     with Path("demo/5_demo_analysis/final_structures.csv").open() as f:
         (row,) = csv.DictReader(f)
+    assert row["stop_reason"] == "max_geometry_cycles"
     assert (row["Stacking"], row["filename"], row["layers"]) == (
         "incl",
         "sample.cif",

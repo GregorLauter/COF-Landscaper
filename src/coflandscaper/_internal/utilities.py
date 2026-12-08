@@ -11,6 +11,11 @@ from typing import TypedDict
 
 import pandas as pd
 
+_CRYSTAL_STATUS_FIELDS = (
+    "optimization_status",
+    "stop_reason",
+    "program_status",
+)
 _ENERGY_FIELDS = (
     "n_atoms",
     "energy_eV",
@@ -28,6 +33,12 @@ def _validate_energy_csv(path: Path, *keys: str) -> None:
     if not columns:
         raise ValueError(
             f"No valid energies in {path}. Expected a per-atom energy CSV."
+        )
+    if "optimization_status" in keys and not set(
+        _CRYSTAL_STATUS_FIELDS
+    ) <= set(columns):
+        raise ValueError(
+            f"Historical CRYSTAL optimization schema in {path}. Explicitly remove the derived table and regenerate it from the authenticated outputs."
         )
     legacy = {
         "energy_rel_eV",

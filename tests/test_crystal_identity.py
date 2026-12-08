@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from ase import Atoms
+from crystal_output import completed_output, fraction_block, terminal_text
 
 from coflandscaper import (
     PXRD,
@@ -18,21 +19,6 @@ from coflandscaper._internal.site_identity import (
     read_sites,
     write_sites,
 )
-
-
-def fraction_block(
-    frac: np.ndarray, order: list[int], cell: str = "10 10 8 90 90 90"
-) -> list[str]:
-    return [
-        "LATTICE PARAMETERS (ANGSTROMS AND DEGREES)",
-        "A B C ALPHA BETA GAMMA",
-        cell,
-        f"ATOMS IN THE ASYMMETRIC UNIT {len(frac)} - ATOMS IN THE UNIT CELL: {len(frac)}",
-        "ATOM X/A Y/B Z/C",
-        "*****",
-        *[f"{i + 1} T 6 C " + " ".join(map(str, frac[i])) for i in order],
-        "",
-    ]
 
 
 def cart_block(frac: np.ndarray, order: list[int]) -> list[str]:
@@ -90,7 +76,14 @@ def test_identified_crystal_job(tmp_path: Path, *, cartesian: bool) -> None:
     directory.mkdir(parents=True)
     job = job.rename(directory / job.name)
     out = directory / "s.out"
-    out.write_text("\n".join(lines))
+    out.write_text(
+        terminal_text(
+            lines[: 1 + len(initial)],
+            fraction_block(final, orders),
+            lines[2 + len(initial) :],
+            -4.0,
+        )
+    )
     (path,) = reader.extract_cif(
         "c", "incl", input_base_folder=str(mode.parent)
     )
@@ -195,28 +188,6 @@ def _candidate(root: Path, stem: str, layers: int) -> Path:
     return path
 
 
-def _completed(job: Path, energy: float) -> None:
-    lines, parents, layers = dft._identified_job(job)
-    n = parents * layers
-    frac = np.array([row.split()[1:] for row in lines[6 : 6 + n]], float)
-    order = list(reversed(range(n)))
-    job.with_suffix(".out").write_text(
-        "\n".join(
-            [
-                lines[0],
-                *fraction_block(frac, order, lines[4]),
-                "FINAL OPTIMIZED GEOMETRY",
-                *fraction_block(
-                    frac + np.array([0.01, 0, 0]), order, lines[4]
-                ),
-                f"TOTAL ENERGY + DISP + GCP (AU) {energy}",
-                " TELAPSE 0:01",
-                "end",
-            ]
-        )
-    )
-
-
 def test_standalone_refinement(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     root = Path("DFT")
@@ -233,7 +204,11 @@ def test_standalone_refinement(tmp_path, monkeypatch) -> None:
         assert job == root / "jobs" / job.stem / f"{job.stem}.d12"
         _, parents, submitted_layers = dft._identified_job(job)
         assert (parents, submitted_layers) == (2, layers)
-        _completed(job, energy)
+        completed_output(
+            job,
+            energy,
+            reason="max_geometry_cycles" if job.stem == "NA" else "four_tests",
+        )
 
     csv_path = calc.read_refinement()
     assert csv_path == root / "energies.csv"
@@ -244,12 +219,15 @@ def test_standalone_refinement(tmp_path, monkeypatch) -> None:
     table = pd.read_csv(
         csv_path, dtype={"structure": str}, keep_default_na=False
     ).set_index("structure")
-    assert list(table) == [
+    assert set(table) == {
         "n_atoms",
         "energy_eV",
         "energy_eV_per_atom",
         "energy_rel_eV_per_atom",
-    ]
+        "optimization_status",
+        "stop_reason",
+        "program_status",
+    }
     for name, (layers, energy) in cases.items():
         filename = f"{name}.cif"
         original = root / "input" / filename
@@ -262,7 +240,9 @@ def test_standalone_refinement(tmp_path, monkeypatch) -> None:
             initial.get_scaled_positions()[::-1] + np.array([0.01, 0, 0]),
         )
         per_atom = energy / (2 * layers)
-        assert table.loc[name].tolist() == pytest.approx(
+        assert table.loc[
+            name, list(dft._ENERGY_FIELDS)
+        ].tolist() == pytest.approx(
             [
                 2 * layers,
                 energy * dft.HARTREE_TO_EV,
@@ -270,12 +250,26 @@ def test_standalone_refinement(tmp_path, monkeypatch) -> None:
                 (per_atom + 1.5) * dft.HARTREE_TO_EV,
             ]
         )
+    current = csv_path.read_bytes()
+    table.drop(columns=list(dft._CRYSTAL_STATUS_FIELDS)).to_csv(csv_path)
+    historical = csv_path.read_bytes()
+    with pytest.raises(ValueError, match="schema"):
+        calc.read_refinement()
+    assert csv_path.read_bytes() == historical
+    csv_path.unlink()
+    assert calc.read_refinement() == csv_path
+    assert csv_path.read_bytes() == current
     assert calc.read_refinement() == csv_path
     with pytest.warns(UserWarning, match="4 layers"):
         analysis = AnalyzeStacking().analyze_folder()
     assert analysis["Stacking"].isna().all()
     analysis = analysis.set_index("filename")
     assert analysis.loc["001.cif", "ILD"] == pytest.approx(3.5)
+    assert tuple(analysis.loc["NA.cif", list(dft._CRYSTAL_STATUS_FIELDS)]) == (
+        "unconverged",
+        "max_geometry_cycles",
+        "failed",
+    )
     assert analysis.loc["NA.cif", "ILS"] == pytest.approx(0)
     assert pd.isna(analysis.loc["four.layer.cif", "ILD"])
     assert analysis.loc["four.layer.cif", "n_atoms"] == 8
@@ -310,7 +304,7 @@ def test_refinement_rejects_incompatible_or_partial_results(
     assert not (root / "jobs").exists()
     a.with_name("bad.cif").unlink()
     (first,) = calc.prepare_refinement(root)
-    _completed(first, -1)
+    completed_output(first, -1)
     csv_path = calc.read_refinement(root)
     cif = root / "optimized" / a.name
     saved = (csv_path.read_bytes(), cif.read_bytes())
@@ -322,10 +316,10 @@ def test_refinement_rejects_incompatible_or_partial_results(
     out.write_text(first.with_suffix(".out").read_text())
     with pytest.raises(ValueError, match="does not match"):
         calc.read_refinement(root)
-    _completed(job, -9)
+    completed_output(job, -9)
     completed = out.read_text()
     out.write_text(completed.replace("TELAPSE", "incomplete"))
-    with pytest.raises(ValueError, match="completed CRYSTAL energy"):
+    with pytest.raises(ValueError, match="unknown \\(incomplete\\)"):
         calc.read_refinement(root)
     out.write_text(completed)
     with pytest.raises(ValueError, match="Incompatible calculator"):
@@ -346,7 +340,7 @@ def test_refinement_rejects_incompatible_or_partial_results(
     assert cif.read_text() == "unrelated CIF"
     assert csv_path.read_bytes() == csv_bytes
     cif.write_bytes(saved[1])
-    _completed(first, -7)
+    completed_output(first, -7)
     with pytest.raises(
         ValueError, match="Incompatible existing refinement energies"
     ):

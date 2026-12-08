@@ -1,9 +1,12 @@
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
+from crystal_output import completed_output, fraction_block, terminal_text
 
 import coflandscaper as cl
+from coflandscaper._internal.dft import _terminal_optimization
 
 
 @pytest.mark.unit
@@ -294,7 +297,6 @@ def test_dft_optimization_routes_nested_jobs_by_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    import numpy as np
     from ase import Atoms
 
     from coflandscaper._internal.dft import HARTREE_TO_EV
@@ -327,9 +329,10 @@ def test_dft_optimization_routes_nested_jobs_by_mode(
         job = base / mode / "same"
         title = (job / "same.d12").read_text().splitlines()[0]
         assert title.startswith(f"CLSTACK1 2 {layers} ")
-        (job / "same.out").write_text(
-            title
-            + "\nTOTAL ENERGY + DISP + GCP (AU) -4.0\n TELAPSE 0:01\nfinal"
+        completed_output(
+            job / "same.d12",
+            -4.0,
+            reason="energy_stagnation" if mode == "serr" else "four_tests",
         )
     with pytest.raises(ValueError, match="fresh calculation directory"):
         reader.generate_input("c", "both")
@@ -352,12 +355,63 @@ def test_dft_optimization_routes_nested_jobs_by_mode(
     )
     assert reader.read(str(base / "incl")) == table
     pd.testing.assert_frame_equal(pd.read_csv(table), expected)
+    assert expected.optimization_status.tolist() == [
+        "converged",
+        "unconverged",
+    ]
+    assert expected.stop_reason.tolist() == ["four_tests", "energy_stagnation"]
+    assert expected.program_status.tolist() == ["completed", "completed"]
+    reader.extract_cif("c", "both")
+    with pytest.warns(UserWarning, match="4 layers"):
+        cl.AnalyzeStacking().run("c", print_values=False)
+    summary = pd.read_csv("c/5_c_analysis/final_structures.csv").set_index(
+        "Stacking"
+    )
+    assert summary.loc["serr", "stop_reason"] == "energy_stagnation"
+    # A partial rerun must never inherit first-point energies from the old schema.
+    historical = expected.drop(
+        columns=["optimization_status", "stop_reason", "program_status"]
+    )
+    historical.to_csv(table, index=False)
+    saved_old = table.read_bytes()
+    for method in (
+        lambda: reader.read(str(base / "incl")),
+        lambda: reader.read_output("c", "incl"),
+        lambda: cl.AnalyzeStacking().run("c", "incl"),
+    ):
+        with pytest.raises(ValueError, match="schema"):
+            method()
+        assert table.read_bytes() == saved_old
+    table.unlink()
+    reader.read_output("c", "both")
     incl = base / "incl/same/same.out"
     incl.write_text(incl.read_text().replace("-4.0", "-1.0"))
     reader.read_output("c", "incl")
     assert pd.read_csv(table).energy_rel_eV_per_atom.tolist() == pytest.approx(
         [HARTREE_TO_EV / 4, 0]
     )
+    # The CSV and CIF readers reject the same unpaired geometry.
+    good = incl.read_text()
+    published_cif = base / "incl/same.cif"
+    existing_cif = published_cif.read_bytes()
+    _, final_block = good.split("FINAL OPTIMIZED GEOMETRY")
+    incl.write_text(
+        good.replace(
+            "FINAL OPTIMIZED GEOMETRY" + final_block,
+            "FINAL OPTIMIZED GEOMETRY"
+            + final_block.replace("0.01 ", "0.37 ", 1),
+        )
+    )
+    assert incl.read_text() != good
+    with pytest.raises(RuntimeError, match="indexed positions"):
+        reader.read(str(base / "incl"))
+    with pytest.raises(ValueError, match="indexed positions"):
+        reader.extract_structures(str(base / "incl"))
+    with pytest.raises(ValueError, match="indexed positions"):
+        reader.extract_cif("c", "both", output_base_folder="unpublished")
+    assert not Path("unpublished").exists()
+    assert published_cif.read_bytes() == existing_cif
+    incl.write_text(good)
     saved = table.read_bytes()
     (base / "serr/same/same.out").write_text("incomplete")
     with pytest.raises(RuntimeError, match="keeping existing"):
@@ -381,3 +435,147 @@ def test_dft_optimization_routes_nested_jobs_by_mode(
         reader.read_output("c", "both")
     assert legacy.read_text() == "historical"
     assert table.read_bytes() == saved
+
+
+@pytest.mark.parametrize(
+    ("reason", "status", "program"),
+    [
+        ("four_tests", "converged", "completed"),
+        ("first_point_gradient", "converged", "completed"),
+        ("energy_stagnation", "unconverged", "completed"),
+        ("max_geometry_cycles", "unconverged", "failed"),
+    ],
+)
+def test_terminal_optimization_outcomes(reason, status, program) -> None:
+    geom = fraction_block(np.array([[0.1, 0.2, 0.3]]), [0])
+    text = terminal_text(geom, geom, geom, -1943.681116337, reason)
+    if reason == "first_point_gradient":
+        # At point one the corrected total and the bare electronic energy differ.
+        text = text.replace(
+            "TOTAL ENERGY(DFT)(AU)(  6) -1943.6811163370000",
+            "TOTAL ENERGY(DFT)(AU)(  6) -1943.6000000000000\nTOTAL ENERGY + DISP + GCP (AU) -1943.6811163370000",
+        )
+    if reason == "four_tests":
+        # Both an earlier failed trial and a provisional stagnation stop are superseded.
+        text = (
+            text.replace(
+                "OPTIMIZATION - POINT 2",
+                "OPTIMIZATION - POINT 2\nENERGY CHANGE > 0: STEP REJECTED. RETRYING WITH A NEW STEP\n"
+                "COORDINATE AND CELL OPTIMIZATION - POINT 3\n"
+                "FLAT SURFACE - NO CHANGE IN ENERGY FOR   4 STEPS\n"
+                "CONVERGENCE TESTS NOT SATISFIED AFTER 3 ENERGY AND GRADIENT CALCULATIONS\n"
+                "FINALRUN OPTION: RE-STARTING OPTIMIZATION\n"
+                "COORDINATE AND CELL OPTIMIZATION - POINT 4",
+            )
+            .replace("AFTER 2 ENERGY", "AFTER 4 ENERGY")
+            .replace("POINTS 2 *", "POINTS 4 *")
+        )
+        # The last printed digit differs between the point and the terminal summary.
+        text = text.replace(
+            "-1943.6811163370000", "-1.9436811163374E+03"
+        ).replace("-1943.681116337000 ", "-1.943681116337E+03 ")
+    r = _terminal_optimization(text)
+    assert (r.optimization_status, r.stop_reason, r.program_status) == (
+        status,
+        reason,
+        program,
+    )
+    assert r.energy == -1943.681116337
+    assert cl.CrystalOpt()._extract_energy_au(text) == r.energy
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "program", "diagnostic"),
+    [
+        ("POINTS 2 *", "POINTS 3 *", "completed", "point differs"),
+        (
+            "-4.0000000000000 ",
+            "-4.1230000000000 ",
+            "completed",
+            "point energy",
+        ),
+        (
+            "MAX GRADIENT 0.000076",
+            "STEP REJECTED\nMAX GRADIENT 0.000076",
+            "completed",
+            "unverified",
+        ),
+        (
+            "CONVERGED YES\nRMS DISPLAC.",
+            "CONVERGED NO\nRMS DISPLAC.",
+            "completed",
+            "contradictory",
+        ),
+        (
+            "TTTTTTTTTT END",
+            "FINALRUN OPTION: RE-STARTING OPTIMIZATION\nTTTTTTTTTT END",
+            "completed",
+            "superseded",
+        ),
+        (
+            "TTTTTTTTTT END",
+            "TOTAL ENERGY + DISP + GCP (AU) -5.0\nTTTTTTTTTT END",
+            "completed",
+            "unverified",
+        ),
+        ("END         TELAPSE", "OPTI        TELAPSE", "incomplete", "footer"),
+        (
+            "EEEEEEEEEE TERMINATION  DATE",
+            "scheduler exit code 0",
+            "incomplete",
+            "footer",
+        ),
+        ("* OPT END - CONVERGED", "* OPT END - OTHER", "completed", "OPT END"),
+    ],
+)
+def test_unverified_result_is_not_an_energy(
+    old, new, program, diagnostic
+) -> None:
+    geom = fraction_block(np.array([[0.1, 0.2, 0.3]]), [0])
+    original = terminal_text(geom, geom, geom, -4)
+    assert old in original
+    text = original.replace(old, new)
+    r = _terminal_optimization(text)
+    assert (r.optimization_status, r.program_status) == ("unknown", program)
+    assert diagnostic in r.stop_reason
+    assert r.energy is None
+    assert r.atoms is None
+    assert cl.CrystalOpt()._extract_energy_au(text) is None
+
+
+def test_geometry_or_limit_mismatch_and_scf_failure() -> None:
+    geom = fraction_block(np.array([[0.1, 0.2, 0.3]]), [0])
+    moved = fraction_block(np.array([[0.1, 0.25, 0.3]]), [0])
+    text = terminal_text(geom, geom, moved, -4)
+    assert "indexed positions" in _terminal_optimization(text).stop_reason
+    limit = terminal_text(geom, geom, geom, -4, "max_geometry_cycles")
+    r = _terminal_optimization(
+        limit.replace(
+            "ALLOWED NUMBER OF STEPS  2", "ALLOWED NUMBER OF STEPS  500"
+        )
+    )
+    assert (r.optimization_status, r.program_status, r.energy) == (
+        "unknown",
+        "failed",
+        None,
+    )
+    scf = (
+        "COORDINATE AND CELL OPTIMIZATION - POINT 1\n"
+        "== SCF ENDED - TOO MANY CYCLES            E(AU) -2.1554440836726E+04 CYCLES  50\n"
+        "ERROR **** OPTGEOM **** SCF FAILED - OPTGEOM STOP\n"
+        "TTTTTTTTTT ERR         TELAPSE 7023.39 TCPU 140406.71"
+    )
+    r = _terminal_optimization(scf)
+    assert (
+        r.optimization_status,
+        r.stop_reason,
+        r.program_status,
+        r.energy,
+    ) == ("unknown", "SCF failure", "failed", None)
+    interrupted = text.split("TOTAL ENERGY(DFT)", 1)[0]
+    r = _terminal_optimization(interrupted)
+    assert (r.optimization_status, r.program_status, r.energy) == (
+        "unknown",
+        "incomplete",
+        None,
+    )
