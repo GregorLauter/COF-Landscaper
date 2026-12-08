@@ -108,7 +108,7 @@ def test_crystal_sp_read_writes_sorted_csv_with_relative_energy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """This test ensures Crystal SP read writes deterministic CSV rows and relative energies."""
-    in_dir = tmp_path / "cof-x" / "2_cof-x_matrix" / "dft_serr"
+    in_dir = tmp_path / "cof-x" / "2_cof-x_matrix" / "serr"
     s1 = in_dir / "cof-z10_L20"
     s2 = in_dir / "cof-z20_L10"
     s1.mkdir(parents=True)
@@ -126,6 +126,7 @@ def test_crystal_sp_read_writes_sorted_csv_with_relative_energy(
             "6 0 0 0",
             "6 0 0 0.5",
         ]
+        geometry.extend(cl.CrystalSP()._post_block.splitlines())
         title = _job_title(1, 2, geometry)
         (folder / f"{folder.name}.d12").write_text(
             "\n".join([title, *geometry])
@@ -146,8 +147,8 @@ def test_crystal_sp_read_writes_sorted_csv_with_relative_energy(
 
     monkeypatch.chdir(tmp_path)
     csv_path = cl.CrystalSP().read(str(in_dir))
-    assert csv_path.name.endswith("_dft.csv")
-    other = in_dir.parent / "dft_incl" / "cof_z10_L20"
+    assert csv_path.name == "cof-x_sp_energies_serr.csv"
+    other = in_dir.parent / "incl" / "cof_z10_L20"
     other.mkdir(parents=True)
     (other / "cof_z10_L20.out").write_text(
         submitted(other, 7) + "TOTAL ENERGY + DISP + GCP (AU) -60.0" + tail
@@ -212,24 +213,27 @@ def test_parse_atom_lines_skips_invalid_rows_then_collects_atoms() -> None:
 
 @pytest.mark.unit
 def test_crystal_generate_input_validates_mode_and_routes_subfolders(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """This test ensures Crystal generate_input validates mode and routes expected input and output folders."""
+    monkeypatch.chdir(tmp_path)
     calls: list[tuple[str, str]] = []
 
-    def fake_run(
-        _self: cl.Crystal, input_folder: str, output_folder: str | None = None
-    ) -> None:
-        assert output_folder is not None
-        calls.append((input_folder, output_folder))
+    def fake_prepare(_self, root, folders):
+        assert root == Path("cof-a/2_cof-a_matrix")
+        calls.extend(
+            (str(source), str(destination))
+            for source, destination, _layers in folders
+        )
 
-    monkeypatch.setattr(cl.Crystal, "run", fake_run)
+    monkeypatch.setattr(cl.Crystal, "_prepare_jobs", fake_prepare)
 
     crystal = cl.Crystal(post_block="")
     crystal.generate_input("cof-a", mode="both")
     assert calls == [
-        ("cof-a/2_cof-a_matrix/serr", "cof-a/2_cof-a_matrix/dft_serr"),
-        ("cof-a/2_cof-a_matrix/incl", "cof-a/2_cof-a_matrix/dft_incl"),
+        ("cof-a/2_cof-a_matrix/serr", "cof-a/2_cof-a_matrix/serr"),
+        ("cof-a/2_cof-a_matrix/incl", "cof-a/2_cof-a_matrix/incl"),
     ]
 
     with pytest.raises(ValueError, match="mode must be"):
@@ -237,39 +241,36 @@ def test_crystal_generate_input_validates_mode_and_routes_subfolders(
 
 
 @pytest.mark.unit
-def test_crystal_sp_read_output_appends_dft_suffix_to_default_csv_names(
+def test_crystal_sp_read_output_uses_standard_csv_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """This test ensures CrystalSP read_output writes _dft-suffixed CSV names by default."""
-    calls: list[tuple[str, str | None, str]] = []
+    """This test ensures CrystalSP read_output uses common mode-specific CSV names by default."""
+    calls: list[tuple[str, str | None]] = []
 
     def fake_read(
         _self: cl.CrystalSP,
         input_folder: str,
         output_csv_dir: str | None = None,
-        output_filename_suffix: str = "",
         *,
         cof_name: str | None = None,
     ) -> Path:
         assert cof_name == "cof-a"
-        calls.append((input_folder, output_csv_dir, output_filename_suffix))
+        calls.append((input_folder, output_csv_dir))
         out_dir = output_csv_dir or "cof-a/3_cof-a_landscape"
-        mode_tag = Path(input_folder).name.replace("dft_", "")
-        return Path(
-            f"{out_dir}/cof-a_sp_energies_{mode_tag}{output_filename_suffix}.csv"
-        )
+        mode_tag = Path(input_folder).name
+        return Path(f"{out_dir}/cof-a_sp_energies_{mode_tag}.csv")
 
     monkeypatch.setattr(cl.CrystalSP, "read", fake_read)
 
     outputs = cl.CrystalSP().read_output("cof-a", mode="both")
 
     assert calls == [
-        ("cof-a/2_cof-a_matrix/dft_serr", None, "_dft"),
-        ("cof-a/2_cof-a_matrix/dft_incl", None, "_dft"),
+        ("cof-a/2_cof-a_matrix/serr", None),
+        ("cof-a/2_cof-a_matrix/incl", None),
     ]
     assert outputs == [
-        Path("cof-a/3_cof-a_landscape/cof-a_sp_energies_serr_dft.csv"),
-        Path("cof-a/3_cof-a_landscape/cof-a_sp_energies_incl_dft.csv"),
+        Path("cof-a/3_cof-a_landscape/cof-a_sp_energies_serr.csv"),
+        Path("cof-a/3_cof-a_landscape/cof-a_sp_energies_incl.csv"),
     ]
 
 
@@ -279,7 +280,7 @@ def test_crystal_sp_read_does_not_create_default_output_dir_on_missing_input(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """This test ensures failing CrystalSP reads do not leave empty default output folders."""
-    in_dir = tmp_path / "cof-x" / "2_cof-x_matrix" / "dft_serr"
+    in_dir = tmp_path / "cof-x" / "2_cof-x_matrix" / "serr"
     in_dir.mkdir(parents=True)
 
     monkeypatch.chdir(tmp_path)
@@ -323,7 +324,7 @@ def test_dft_optimization_routes_nested_jobs_by_mode(
         write_sites(folder / "same.cif", atoms)
     reader.generate_input("c", "both", opt_layers_serrated=4)
     for mode, layers in (("incl", 2), ("serr", 4)):
-        job = base / f"dft_{mode}" / "same"
+        job = base / mode / "same"
         title = (job / "same.d12").read_text().splitlines()[0]
         assert title.startswith(f"CLSTACK1 2 {layers} ")
         (job / "same.out").write_text(
@@ -333,7 +334,7 @@ def test_dft_optimization_routes_nested_jobs_by_mode(
     with pytest.raises(ValueError, match="fresh calculation directory"):
         reader.generate_input("c", "both")
     (table,) = reader.read_output("c", "both")
-    assert table.name == "c_opt_energies_dft.csv"
+    assert table.name == "c_opt_energies.csv"
     expected = pd.read_csv(table)
     assert expected.n_atoms.tolist() == [4, 8]
     assert expected.energy_eV.tolist() == pytest.approx(
@@ -349,24 +350,24 @@ def test_dft_optimization_routes_nested_jobs_by_mode(
     assert expected.loc[1, "energy_eV_per_atom"] == pytest.approx(
         -4 * HARTREE_TO_EV / 8
     )
-    assert reader.read(str(base / "dft_incl")) == table
+    assert reader.read(str(base / "incl")) == table
     pd.testing.assert_frame_equal(pd.read_csv(table), expected)
-    incl = base / "dft_incl/same/same.out"
+    incl = base / "incl/same/same.out"
     incl.write_text(incl.read_text().replace("-4.0", "-1.0"))
     reader.read_output("c", "incl")
     assert pd.read_csv(table).energy_rel_eV_per_atom.tolist() == pytest.approx(
         [HARTREE_TO_EV / 4, 0]
     )
     saved = table.read_bytes()
-    (base / "dft_serr/same/same.out").write_text("incomplete")
+    (base / "serr/same/same.out").write_text("incomplete")
     with pytest.raises(RuntimeError, match="keeping existing"):
         reader.read_output("c", "both")
     assert table.read_bytes() == saved
-    job = base / "dft_incl/same/same.d12"
+    job = base / "incl/same/same.d12"
     original = job.read_text()
     job.write_text(original.replace("CLSTACK1", "historical"))
     with pytest.raises(ValueError, match="Missing verified"):
-        reader.read(str(base / "dft_incl"))
+        reader.read(str(base / "incl"))
     job.write_text(original)
     out = job.with_suffix(".out")
     out.write_text(out.read_text().replace("CLSTACK1", "unmatched"))
@@ -376,7 +377,7 @@ def test_dft_optimization_routes_nested_jobs_by_mode(
 
     legacy = base / "c_opt_energies_per_layer_dft.csv"
     legacy.write_text("historical")
-    with pytest.raises(ValueError, match="Historical per-layer"):
+    with pytest.raises(ValueError, match="Historical"):
         reader.read_output("c", "both")
     assert legacy.read_text() == "historical"
     assert table.read_bytes() == saved

@@ -33,8 +33,10 @@ from .site_identity import (
 from .stacking_descriptors import DETAIL_FIELDS, stacking_metrics
 from .utilities import (
     _ENERGY_FIELDS,
+    _check_stage,
     _in_notebook,
     _opt_energy_path,
+    _read_provenance,
     _validate_energy_csv,
 )
 
@@ -111,20 +113,14 @@ class AnalyzeStacking:
         Raises:
             FileNotFoundError: If folder is missing or contains no valid CIFs.
         """
-        files: list[str] = []
         if not folder.exists():
             raise FileNotFoundError(f"Input folder not found: {folder}")
 
-        for entry in sorted(folder.iterdir()):
-            if entry.is_file() and entry.suffix.lower() == ".cif":
-                files.append(str(entry))
-            elif entry.is_dir():
-                candidate = entry / f"{entry.name}.cif"
-                if (
-                    candidate.is_file()
-                    and not (folder / candidate.name).is_file()
-                ):
-                    files.append(str(candidate))
+        files = sorted(
+            str(p)
+            for p in folder.iterdir()
+            if p.is_file() and p.suffix.lower() == ".cif"
+        )
 
         if not files:
             raise FileNotFoundError(f"No .cif files found in: {folder}")
@@ -173,19 +169,17 @@ class AnalyzeStacking:
         self,
         cof_name: str,
         input_base_path: Path,
-        dft: bool,
     ) -> dict[tuple[str, str], dict[str, float]]:
         """Load per-structure per-mode energies from optimization CSV.
 
         Args:
             cof_name: COF identifier used for CSV naming.
             input_base_path: Base optimization folder.
-            dft: If `True`, load DFT energy CSV variant.
 
         Returns:
             Energy fields indexed by starting mode and structure stem.
         """
-        csv_path = _opt_energy_path(input_base_path, cof_name, dft=dft)
+        csv_path = _opt_energy_path(input_base_path, cof_name)
         if not csv_path.exists():
             return {}
 
@@ -243,6 +237,10 @@ class AnalyzeStacking:
                     current = energy_map.get(
                         (mode, Path(row["filename"]).stem)
                     )
+                    if current is None and row.get("energy_eV"):
+                        raise ValueError(
+                            "Cannot verify the preserved analysis energy against this optimization stage. Reanalyse both modes in a fresh directory."
+                        )
                     if current is not None:
                         row.update(
                             {key: str(value) for key, value in current.items()}
@@ -269,7 +267,6 @@ class AnalyzeStacking:
         mode: str = "both",
         input_base: str | Path | None = None,
         output_base: str | Path | None = None,
-        dft: bool = False,
         print_values: bool | None = None,
         source: str = "opt",
     ) -> pd.DataFrame:
@@ -301,8 +298,6 @@ class AnalyzeStacking:
                 determined by ``source``.
             output_base: Optional analysis output-folder override. Defaults to the
                 folder determined by ``source``.
-            dft: If ``True``, analyze ``dft_{mode}`` subfolders and write
-                ``final_structures_dft.csv``. Defaults to ``False``.
             print_values: Whether to print calculated ILD/ILS values to standard
                 output with two decimal places. By default, print in scripts and
                 let Jupyter display the returned table in notebooks.
@@ -340,14 +335,25 @@ class AnalyzeStacking:
         energy_map = self._load_energy_map(
             cof_name=cof_name,
             input_base_path=base,
-            dft=dft,
         )
 
+        provenance = (
+            _read_provenance(base, "optimization") if source == "opt" else None
+        )
+        if provenance is not None:
+            _check_stage(output_base_path, "analysis", provenance)
+        elif (
+            energy_map
+            or _read_provenance(output_base_path, "analysis") is not None
+        ):
+            raise ValueError(
+                f"Missing optimization calculator provenance for energy analysis in {base}."
+            )
         rows: list[dict[str, float | str]] = []
         if print_values is None:
             print_values = not _in_notebook()
         for selected_mode in modes:
-            folder = base / (f"dft_{selected_mode}" if dft else selected_mode)
+            folder = base / selected_mode
             files = self._collect_cifs(folder)
             label = "Serrated" if selected_mode == "serr" else "Inclined"
             if print_values:
@@ -388,10 +394,7 @@ class AnalyzeStacking:
                 )
 
         output_base_path.mkdir(parents=True, exist_ok=True)
-        output_csv_name = (
-            "final_structures_dft.csv" if dft else "final_structures.csv"
-        )
-        output_csv = output_base_path / output_csv_name
+        output_csv = output_base_path / "final_structures.csv"
 
         merged_rows = self._merge_existing_rows(
             output_csv=output_csv,
@@ -399,6 +402,8 @@ class AnalyzeStacking:
             energy_map=energy_map,
         )
 
+        if provenance is not None:
+            _check_stage(output_base_path, "analysis", provenance, record=True)
         with open(output_csv, "w", newline="") as csvfile:
             writer = csv.DictWriter(
                 csvfile,
@@ -423,7 +428,6 @@ class AnalyzeStacking:
         mode: str = "both",
         input_base: str | Path | None = None,
         output_base: str | Path | None = None,
-        dft: bool = False,
         print_values: bool | None = None,
         source: str = "opt",
     ) -> pd.DataFrame:
@@ -435,7 +439,6 @@ class AnalyzeStacking:
                 Defaults to ``"both"``.
             input_base: Optional input base-folder override.
             output_base: Optional analysis output-folder override.
-            dft: If ``True``, analyze DFT-mode structures. Defaults to ``False``.
             print_values: Whether to print calculated ILD/ILS values. The default prints outside notebooks.
             source: Structure stage to analyze: ``"opt"`` or ``"postopt"``.
                 Defaults to ``"opt"``.
@@ -445,7 +448,6 @@ class AnalyzeStacking:
             mode=mode,
             input_base=input_base,
             output_base=output_base,
-            dft=dft,
             print_values=print_values,
             source=source,
         )
@@ -614,7 +616,6 @@ class VisualizeCOF:
         cof_name: str,
         mode: str = "both",
         input_base: str | Path | None = None,
-        dft: bool = False,
         source: str = "opt",
         add_unit_cell: bool = True,
         supercell_size_serr: tuple[int, int, int] = (2, 2, 1),
@@ -633,8 +634,6 @@ class VisualizeCOF:
                 Defaults to ``"both"``.
             input_base: Optional input base-folder override. Defaults to the folder
                 determined by ``source``.
-            dft: If ``True``, read structures from ``dft_{mode}`` subfolders.
-                Defaults to ``False``.
             source: Structure stage to visualize: ``"opt"`` or ``"postopt"``.
                 Defaults to ``"opt"``.
             add_unit_cell: Whether to display the crystallographic unit cell.
@@ -671,7 +670,7 @@ class VisualizeCOF:
         views = []
 
         for selected_mode in modes:
-            folder = base / (f"dft_{selected_mode}" if dft else selected_mode)
+            folder = base / selected_mode
             files = analyzer._collect_cifs(folder)
             label = "Serrated" if selected_mode == "serr" else "Inclined"
             supercell_size = (

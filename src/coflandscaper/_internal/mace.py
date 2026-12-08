@@ -96,4 +96,5 @@ def _default_mace(**kwargs: Any):
             f"d3_detected={d3_detected}\n"
             f"requested_calc_settings={settings}\n"
         )
+    calc._coflandscaper_settings = settings
     return calc

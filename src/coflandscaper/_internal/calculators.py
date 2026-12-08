@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import inspect
+import json
 import os
 import re
+import uuid
 import warnings
 from collections.abc import Callable, Mapping
 from importlib import import_module
@@ -31,6 +35,7 @@ from .site_identity import (
 )
 from .utilities import (
     _ENERGY_FIELDS,
+    _check_stage,
     _normalize_energies,
     _opt_energy_path,
     _validate_energy_csv,
@@ -199,6 +204,63 @@ def _resolve_calculator(
     return result
 
 
+def _ase_provenance(
+    calc: _Calculator, options: Mapping[str, Any]
+) -> dict[str, object]:
+    """Use effective ASE parameters or the resolved MACE preset; fail closed for opaque instances."""
+    name = f"{type(calc).__module__}.{type(calc).__qualname__}"
+    preset = getattr(calc, "_coflandscaper_settings", None)
+    raw = getattr(calc, "parameters", None)
+    parameters = dict(raw) if isinstance(raw, Mapping) else {}
+    settings: dict[str, Any] = {
+        "parameters": parameters,
+        **{k: v for k, v in options.items() if k not in parameters},
+    }
+    if preset is not None:
+        settings = {"mace": preset, "parameters": parameters}
+    elif (
+        not name.startswith("ase.calculators.")
+        or getattr(calc, "profile", None) is not None
+        or hasattr(calc, "mixer")
+        or not parameters
+        or any(
+            p.name not in parameters
+            for p in inspect.signature(type(calc).__init__).parameters.values()
+            if p.name != "self"
+            and p.kind not in (p.VAR_KEYWORD, p.VAR_POSITIONAL)
+        )
+    ):
+        # Generic third-party instances can carry unreported weights/settings.
+        # An independent invocation must not certify them as the same model.
+        settings["invocation"] = uuid.uuid4().hex
+
+    def encode(value: Any) -> Any:
+        if isinstance(value, (str, Path)):
+            path = Path(value)
+            if path.is_file():
+                with path.open("rb") as handle:
+                    return {
+                        "file": str(path),
+                        "sha256": hashlib.file_digest(
+                            handle, "sha256"
+                        ).hexdigest(),
+                    }
+            return str(value)
+        if isinstance(value, Mapping):
+            return {k: encode(v) for k, v in value.items()}
+        if isinstance(value, (tuple, list, np.ndarray)):
+            return [encode(v) for v in value]
+        if isinstance(value, np.generic):
+            return value.item()
+        return value
+
+    try:
+        recorded = json.loads(json.dumps(encode(settings), allow_nan=False))
+    except (TypeError, ValueError, OSError):
+        recorded = {"invocation": uuid.uuid4().hex}
+    return {"route": "ASE", "calculator": name, "settings": recorded}
+
+
 def _require_properties(
     calc: _Calculator, operation: str, *properties: str
 ) -> None:
@@ -234,6 +296,7 @@ class SinglePoint:
         instance can be shared by passing it directly to another workflow.
         """
         self.calc = _resolve_calculator(calculator, calculator_kwargs)
+        self._calculator_options = dict(calculator_kwargs or {})
 
     def energy(self, atoms: Atoms) -> float:
         """Attach this calculator and evaluate one structure's total energy in eV."""
@@ -252,6 +315,7 @@ class SinglePoint:
         *,
         cof_name: str,
         mode_tag: str,
+        provenance: dict[str, object],
     ) -> Path:
         """Run single-point evaluation for all CIF files in one folder.
 
@@ -315,6 +379,7 @@ class SinglePoint:
             raise RuntimeError(
                 f"Incomplete single-point results; keeping existing {energies_csv_path}. First failure: {failed[0]}"
             )
+        _check_stage(csv_dir, "screening", provenance, record=True)
         df.to_csv(energies_csv_path, index=False)
 
         if failed:
@@ -342,6 +407,8 @@ class SinglePoint:
         are processed.
 
         When ``input_folder`` is provided, only that explicit folder is processed.
+        Both modes share screening provenance. Reusing the output directory requires
+        verifiably identical calculator settings.
 
         Args:
             cof_name: COF identifier used for default folder resolution.
@@ -353,6 +420,9 @@ class SinglePoint:
         """
         from .ild_ils_utils import get_mode_folders
 
+        csv_dir = Path(output_csv_dir or f"{cof_name}/3_{cof_name}_landscape")
+        provenance = _ase_provenance(self.calc, self._calculator_options)
+
         if input_folder:
             folder_tag = Path(input_folder).name
             mode_tag = folder_tag if mode.lower() == "both" else mode.lower()
@@ -362,20 +432,31 @@ class SinglePoint:
                 raise ValueError(
                     "Choose the matching single stacking mode for a custom matrix folder."
                 )
-            self._run_folder(
-                input_folder=input_folder,
-                output_csv_dir=output_csv_dir,
-                cof_name=cof_name,
-                mode_tag=mode_tag,
-            )
-            return
+            inputs = [(input_folder, mode_tag)]
+        else:
+            inputs = [
+                (folder, Path(folder).name)
+                for folder in get_mode_folders(cof_name, mode)
+            ]
 
-        for folder in get_mode_folders(cof_name, mode):
+        for tag in ("incl", "serr"):
+            _validate_energy_csv(
+                csv_dir / f"{cof_name}_sp_energies_{tag}.csv",
+                "structure",
+                "z",
+                "L",
+            )
+        for folder, _ in inputs:
+            if Path(folder).name in {"incl", "serr"}:
+                _check_stage(Path(folder).parent, "screening", provenance)
+        _check_stage(csv_dir, "screening", provenance)
+        for folder, tag in inputs:
             self._run_folder(
                 input_folder=folder,
                 output_csv_dir=output_csv_dir,
                 cof_name=cof_name,
-                mode_tag=Path(folder).name,
+                mode_tag=tag,
+                provenance=provenance,
             )
 
 
@@ -418,6 +499,7 @@ class GeometryOpt:
         Cartesian atomic z motion.
         """
         self.calc = _resolve_calculator(calculator, calculator_kwargs)
+        self._calculator_options = dict(calculator_kwargs or {})
         self._fmax = 0.01 if fmax is None else fmax
         self._preopt_fmax = 0.03 if fmax is None else fmax
         self._fix_z = fix_z
@@ -558,6 +640,18 @@ class GeometryOpt:
             ``True`` if the optimization converged within ``max_steps``; otherwise
             ``False``.
         """
+        folder = Path(output_path).parent
+        if self._require_p1 and (
+            folder.name in {"serr", "incl"}
+            or (folder / "optimization_provenance.json").is_file()
+        ):
+            root = folder.parent if folder.name in {"serr", "incl"} else folder
+            _check_stage(
+                root,
+                "optimization",
+                self._optimization_provenance(),
+                record=True,
+            )
         return self._optimize_cof(
             input_path, output_path, target_layers=target_layers
         )
@@ -635,6 +729,15 @@ class GeometryOpt:
         finally:
             self._fix_z = prev_fix_z
 
+    def _optimization_provenance(self) -> dict[str, object]:
+        provenance = _ase_provenance(self.calc, self._calculator_options)
+        provenance["optimization"] = {
+            "fmax": self._fmax,
+            "max_steps": self._max_steps,
+            "fix_z": self._fix_z,
+        }
+        return provenance
+
     def process_cifs(
         self,
         input_folder: str,
@@ -652,6 +755,21 @@ class GeometryOpt:
         Returns:
             Mapping from structure stem to convergence status.
         """
+        return self._process_cifs(
+            input_folder,
+            output_folder,
+            target_layers=target_layers,
+            provenance=self._optimization_provenance(),
+        )
+
+    def _process_cifs(
+        self,
+        input_folder: str,
+        output_folder: str,
+        *,
+        target_layers: int | None,
+        provenance: dict[str, object],
+    ) -> dict[str, bool]:
         if target_layers is not None:
             target_layers = positive_layer_count(
                 target_layers, "target_layers"
@@ -663,13 +781,24 @@ class GeometryOpt:
             raise ValueError(
                 f"Optimisation contains stale CIFs: {sorted(stale)}. Use a separate workflow root for different selections or calculators."
             )
+        folder = Path(output_folder)
+        root = folder.parent if folder.name in {"incl", "serr"} else folder
+        if not Path(input_folder).is_dir():
+            raise FileNotFoundError(f"Input folder not found: {input_folder}")
+        _check_stage(
+            root,
+            "optimization",
+            provenance,
+            record=True,
+            flat_cifs=root == folder,
+        )
         Path(output_folder).mkdir(parents=True, exist_ok=True)
         convergence_by_structure: dict[str, bool] = {}
         for file_name in os.listdir(input_folder):
             if file_name.endswith(".cif"):
                 input_path = os.path.join(input_folder, file_name)
                 output_path = os.path.join(output_folder, file_name)
-                converged = self.optimize_cof(
+                converged = self._optimize_cof(
                     input_path, output_path, target_layers=target_layers
                 )
                 convergence_by_structure[Path(file_name).stem] = converged
@@ -908,6 +1037,7 @@ class GeometryOpt:
         ``FrechetCellFilter``. Optimized structures are written to the standard
         optimization folders and, by default, a consolidated per-atom energy CSV
         records whether each structure reached the step limit without converging.
+        Both modes share optimization-stage provenance, independently of screening.
 
         Default folder behavior:
 
@@ -946,20 +1076,33 @@ class GeometryOpt:
         modes = [
             Path(folder).name for folder in get_mode_folders(cof_name, mode)
         ]
+        energy_path = _opt_energy_path(output_base_path, cof_name)
         if save_opt_energies_csv:
-            _opt_energy_path(output_base_path, cof_name)
+            _validate_energy_csv(
+                energy_path,
+                "structure",
+                "stacking_mode",
+                "stopped_due_to_max_steps",
+            )
+        provenance = self._optimization_provenance()
+        _check_stage(output_base_path, "optimization", provenance)
         for tag in modes:
             for cif in (output_base_path / tag).glob("*.cif"):
                 check_existing_layers(cif, counts[tag])
+                if not (Path(input_base) / tag / cif.name).is_file():
+                    raise ValueError(
+                        f"Optimisation contains stale CIFs: {cif}. Use a fresh calculation directory."
+                    )
 
         mode_output_folders: dict[str, Path] = {}
         convergence_map: dict[tuple[str, str], bool] = {}
         for mode_tag in modes:
             target_output = output_base_path / mode_tag
-            mode_convergence = self.process_cifs(
+            mode_convergence = self._process_cifs(
                 input_folder=f"{input_base}/{mode_tag}",
                 output_folder=str(target_output),
                 target_layers=counts[mode_tag],
+                provenance=provenance,
             )
             for structure_name, converged in mode_convergence.items():
                 convergence_map[(mode_tag, structure_name)] = converged

@@ -43,7 +43,7 @@ def test_load_energy_map_skips_malformed_rows(tmp_path: Path) -> None:
     )
 
     result = analyzer._load_energy_map(
-        cof_name="cof-a", input_base_path=tmp_path, dft=False
+        cof_name="cof-a", input_base_path=tmp_path
     )
 
     assert result == {
@@ -80,6 +80,11 @@ def test_run_writes_expected_csv_schema_for_both_modes(
     monkeypatch.setattr(analyzer, "_compute_metrics", fake_metrics)
     monkeypatch.setattr(analyzer, "_load_energy_map", fake_energy_map)
 
+    input_dir = tmp_path / "in"
+    input_dir.mkdir()
+    (input_dir / "optimization_provenance.json").write_text(
+        '{"route":"ASE","calculator":"EMT","settings":{}}'
+    )
     out_dir = tmp_path / "analysis"
     result = analyzer.run(
         cof_name="cof-a",
@@ -136,10 +141,10 @@ def test_run_writes_expected_csv_schema_for_both_modes(
     }
 
 
-def test_run_dft_mode_uses_dft_folder_and_filename(
+def test_run_uses_standard_mode_folder_and_filename(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """This test ensures DFT analysis writes to the dft-specific output contract."""
+    """This test ensures analysis uses the common mode-specific output."""
     analyzer = AnalyzeStacking()
     seen_folders: list[str] = []
 
@@ -161,12 +166,11 @@ def test_run_dft_mode_uses_dft_folder_and_filename(
         mode="serr",
         input_base=tmp_path / "in",
         output_base=out_dir,
-        dft=True,
         print_values=False,
     )
 
-    assert seen_folders == ["dft_serr"]
-    assert (out_dir / "final_structures_dft.csv").exists()
+    assert seen_folders == ["serr"]
+    assert (out_dir / "final_structures.csv").exists()
 
 
 def test_run_merges_with_existing_final_structures_csv(
@@ -198,6 +202,11 @@ def test_run_merges_with_existing_final_structures_csv(
 
     out_dir = tmp_path / "analysis"
     out_dir.mkdir(parents=True)
+    input_dir = tmp_path / "in"
+    input_dir.mkdir()
+    provenance = '{"route":"ASE","calculator":"EMT","settings":{}}'
+    (input_dir / "optimization_provenance.json").write_text(provenance)
+    (out_dir / "analysis_provenance.json").write_text(provenance)
     output_csv = out_dir / "final_structures.csv"
     output_csv.write_text(
         "Stacking,filename,ILD,ILS,n_atoms,energy_eV,energy_eV_per_atom,energy_rel_eV_per_atom,layers\n"
@@ -227,10 +236,23 @@ def test_run_merges_with_existing_final_structures_csv(
     assert (
         float(by_key[("incl", "incl_keep.cif")]["energy_rel_eV_per_atom"]) == 3
     )
+    before = output_csv.read_bytes()
+    stamp = input_dir / "optimization_provenance.json"
+    stamp.write_text(
+        '{"route":"CRYSTAL23","calculator":"CRYSTAL23","settings":{"post_block":"PBE"}}'
+    )
+    with pytest.raises(ValueError, match="Incompatible calculator provenance"):
+        analyzer.analyze(
+            "cof-a", "serr", input_base=input_dir, output_base=out_dir
+        )
+    assert output_csv.read_bytes() == before
+    stamp.write_text(provenance)
     legacy = b"Stacking,filename,ILD,ILS,energy_eV_per_layer,layers\nincl,a.cif,3,1,-9,1\n"
     output_csv.write_bytes(legacy)
     with pytest.raises(ValueError, match="Incompatible energy"):
-        analyzer.analyze("cof-a", mode="both", output_base=out_dir)
+        analyzer.analyze(
+            "cof-a", mode="both", input_base=input_dir, output_base=out_dir
+        )
     assert output_csv.read_bytes() == legacy
 
 

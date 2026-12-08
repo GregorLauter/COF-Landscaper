@@ -98,14 +98,12 @@ class Landscape:
         self,
         input_folder: str,
         cof_name: str | None,
-        dft: bool = False,
     ) -> tuple[Path, Path, str, str | None]:
         """Resolve mode folder and expected CSV path for one landscape run.
 
         Args:
             input_folder: Mode folder path (`serr` or `incl`).
             cof_name: COF identifier used in CSV naming.
-            dft: If `True`, resolve CSV with `_dft` suffix. Defaults to `False`.
 
         Returns:
             Tuple `(csv_dir, csv_path, mode_tag, cof_name)`.
@@ -125,10 +123,7 @@ class Landscape:
         csv_dir = input_path.parent
         if cof_name is None:
             raise ValueError("cof_name must be provided explicitly.")
-        dft_suffix = "_dft" if dft else ""
-        csv_path = (
-            csv_dir / f"{cof_name}_sp_energies_{folder_tag}{dft_suffix}.csv"
-        )
+        csv_path = csv_dir / f"{cof_name}_sp_energies_{folder_tag}.csv"
 
         return csv_dir, csv_path, folder_tag, cof_name
 
@@ -136,7 +131,6 @@ class Landscape:
         self,
         input_folder: str,
         cof_name: str | None = None,
-        dft: bool = False,
         output_folder: str | None = None,
         colorscheme: str = "viridis",
         rel_energy_max: float | None = None,
@@ -152,10 +146,8 @@ class Landscape:
         Args:
             input_folder: Mode folder path (serr or incl) used to infer mode;
                 its parent must contain {cof_name}_sp_energies_{mode}.csv
-                (or {cof_name}_sp_energies_{mode}_dft.csv when dft=True).
             cof_name: COF identifier used for expected CSV naming. Defaults to
                 `None` (must be provided explicitly for this method).
-            dft: If `True`, read input CSVs with `_dft` suffix. Defaults to `False`.
             output_folder: Optional output folder for plots.
                 Defaults to `None` (uses `{cof_name}/3_{cof_name}_landscape`).
             colorscheme: Any valid Matplotlib colormap name.
@@ -168,7 +160,7 @@ class Landscape:
             minima_mode: Minima marker mode: "global" (default) marks only the
                 single global minimum; "local" marks local minima as well.
                 Defaults to `"global"`.
-            method_label: Optional level of theory for ASE energy data.
+            method_label: Optional level of theory for the energy data.
             show_header: If `True`, draw title and header text. Defaults to `True`.
             show_title_block: If True, draw title plus two header lines
                 (stacking mode and level of theory when available).
@@ -182,11 +174,10 @@ class Landscape:
         """
         Path(input_folder)
         csv_dir, csv_path, folder_tag, cof_name = self._resolve_input_csv(
-            input_folder, cof_name, dft=dft
+            input_folder, cof_name
         )
         if not csv_path.exists():
             raise FileNotFoundError(f"CSV not found: {csv_path}")
-        lot_label = "DFT" if dft else method_label
 
         use_mode_naming = (
             folder_tag in {"serr", "incl"} and cof_name is not None
@@ -200,17 +191,14 @@ class Landscape:
             heatmap_dir = Path(f"heatmaps/{folder_tag}")
         heatmap_dir.mkdir(parents=True, exist_ok=True)
 
-        lot_tag = "_dft" if dft else ""
         rel_grid_csv_path: Path | None = None
 
         if use_mode_naming:
-            figure_path = (
-                heatmap_dir / f"pes_{cof_name}_{folder_tag}{lot_tag}.png"
-            )
+            figure_path = heatmap_dir / f"pes_{cof_name}_{folder_tag}.png"
             write_rel_csv = False
         else:
             rel_grid_csv_path = csv_dir / "energy_relative.csv"
-            figure_path = heatmap_dir / f"pes_{folder_tag}{lot_tag}.png"
+            figure_path = heatmap_dir / f"pes_{folder_tag}.png"
             write_rel_csv = True
 
         abs_grid = _read_energy_grid(csv_path)
@@ -290,11 +278,7 @@ class Landscape:
             ax.grid(visible=True, alpha=0.16, linewidth=0.6)
             if show_header and show_title_block:
                 title_name = cof_name or "COF"
-                title_prefix = (
-                    "Potential Energy Landscape (DFT)"
-                    if dft
-                    else "Potential Energy Landscape"
-                )
+                title_prefix = "Potential Energy Landscape"
                 ax.set_title(
                     f"{title_prefix} - {title_name}",
                     fontsize=14,
@@ -315,11 +299,11 @@ class Landscape:
                         va="bottom",
                         fontsize=10,
                     )
-                if lot_label:
+                if method_label:
                     ax.text(
                         0.5,
                         1.02,
-                        f"Level of Theory: {lot_label}",
+                        f"Level of Theory: {method_label}",
                         transform=ax.transAxes,
                         ha="center",
                         va="bottom",
@@ -392,7 +376,6 @@ class Landscape:
         self,
         cof_name: str,
         mode: str = "both",
-        dft: bool = False,
         colorscheme: str = "viridis",
         rel_energy_max: float | None = None,
         show_minima_markers: bool = True,
@@ -422,8 +405,6 @@ class Landscape:
         Args:
             cof_name: COF name used for default path construction.
             mode: Stacking mode selector: ``"incl"``, ``"serr"``, or ``"both"`` (default).
-            dft: If ``True``, read DFT single-point CSV files with the ``_dft`` suffix.
-                Defaults to ``False``.
             colorscheme: Matplotlib colormap used for the PES. Defaults to ``"viridis"``.
             rel_energy_max: Optional positive upper colour limit (eV/atom). Interpolation
                 and minimum detection use uncapped energies. Defaults to ``None``.
@@ -432,7 +413,7 @@ class Landscape:
             minima_mode: Minima mode used for plotting: ``"global"`` marks only the
                 global minimum, while ``"local"`` also marks local minima. Defaults to
                 ``"global"``.
-            method_label: Optional level of theory for ASE energy data.
+            method_label: Optional level of theory for the energy data.
             show_header: Whether plot header information is enabled. Defaults to
                 ``True``.
             show_title_block: Whether to display the title, stacking mode, and level
@@ -466,12 +447,8 @@ class Landscape:
             raise FileNotFoundError(f"Input folder not found: {base_path}")
 
         missing_csvs: list[str] = []
-        dft_suffix = "_dft" if dft else ""
         for mode_tag in mode_tags:
-            expected_csv = (
-                base_path
-                / f"{cof_name}_sp_energies_{mode_tag}{dft_suffix}.csv"
-            )
+            expected_csv = base_path / f"{cof_name}_sp_energies_{mode_tag}.csv"
             if not expected_csv.exists():
                 missing_csvs.append(str(expected_csv))
                 continue
@@ -479,7 +456,6 @@ class Landscape:
             self._plot_single_mode(
                 input_folder=str(base_path / mode_tag),
                 cof_name=cof_name,
-                dft=dft,
                 output_folder=output_folder,
                 colorscheme=colorscheme,
                 rel_energy_max=rel_energy_max,
@@ -728,7 +704,6 @@ class SelectCofs:
         input_folder: str | None = None,
         output_folder: str | None = None,
         *,
-        dft: bool = False,
         energy_csv: str | Path | None = None,
     ) -> None:
         """Select candidate CIF structures for full geometry optimization.
@@ -765,8 +740,7 @@ class SelectCofs:
             autoselect_minima: Automatic selection mode: ``"global"`` selects the
                 global minimum, while ``"local"`` selects detected local minima.
                 Defaults to ``"global"``.
-            dft: Select the DFT energy table instead of the default ASE table.
-            energy_csv: Exact energy CSV for a single mode, overriding dft.
+            energy_csv: Exact energy CSV for a single mode, overriding default discovery.
             input_base: Optional matrix input base folder. Defaults to
                 ``{cof_name}/2_{cof_name}_matrix``.
             output_base: Optional selection output base folder. Defaults to
@@ -798,12 +772,10 @@ class SelectCofs:
             mode_selections: list[tuple[float, float]] = []
             if include_autoselect:
                 csv_dir = Path(f"{cof_name}/3_{cof_name}_landscape")
-                suffix = "_dft" if dft else ""
                 csv_path = (
                     Path(energy_csv)
                     if energy_csv is not None
-                    else csv_dir
-                    / f"{cof_name}_sp_energies_{mode_tag}{suffix}.csv"
+                    else csv_dir / f"{cof_name}_sp_energies_{mode_tag}.csv"
                 )
                 if autoselect_mode == "global":
                     mode_selections.extend(
@@ -826,7 +798,7 @@ class SelectCofs:
             return mode_selections
 
         if input_folder:
-            mode_tag = Path(input_folder).name.replace("dft_", "")
+            mode_tag = Path(input_folder).name
             requested_mode = mode.lower()
             if requested_mode in {"serr", "incl"}:
                 if mode_tag in {"serr", "incl"} and requested_mode != mode_tag:

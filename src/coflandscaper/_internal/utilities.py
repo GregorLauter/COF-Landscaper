@@ -44,17 +44,109 @@ def _validate_energy_csv(path: Path, *keys: str) -> None:
         )
 
 
-def _opt_energy_path(folder: Path, name: str, *, dft: bool = False) -> Path:
-    """Resolve the route-specific energy CSV and protect historical per-layer results."""
-    suffix = "_dft" if dft else ""
-    old = folder / f"{name}_opt_energies_per_layer{suffix}.csv"
-    if old.exists():
-        raise ValueError(
-            f"Historical per-layer energy file {old}. Use a fresh calculation directory for per-atom results."
-        )
-    path = folder / f"{name}_opt_energies{suffix}.csv"
+def _opt_energy_path(folder: Path, name: str) -> Path:
+    """Resolve the common energy CSV without adopting historical energy tables."""
+    for suffix in ("_per_layer", "_per_layer_dft", "_dft"):
+        old = folder / f"{name}_opt_energies{suffix}.csv"
+        if old.exists():
+            raise ValueError(
+                f"Historical optimization energy file {old}. Use a fresh calculation directory."
+            )
+    path = folder / f"{name}_opt_energies.csv"
     _validate_energy_csv(path, "structure", "stacking_mode")
     return path
+
+
+def _read_provenance(root: Path, stage: str) -> dict[str, object] | None:
+    """Read the computational route and settings explicitly recorded by a stage."""
+    path = root / f"{stage}_provenance.json"
+    if not path.exists():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(data, dict)
+        or data.get("route") not in ("ASE", "CRYSTAL23")
+        or not data.get("calculator")
+        or not isinstance(data.get("settings"), dict)
+    ):
+        raise ValueError(f"Invalid calculator provenance in {path}.")
+    return data
+
+
+def _check_stage(
+    root: Path,
+    stage: str,
+    expected: dict[str, object],
+    *,
+    record: bool = False,
+    flat_cifs: bool = False,
+) -> None:
+    """Check both modes before a writer claims a stage or changes existing results."""
+    old = _read_provenance(root, stage)
+    legacy = next(
+        (p for p in (root / "dft_incl", root / "dft_serr") if p.exists()), None
+    )
+    legacy_patterns = {
+        "screening": ("*_sp_energies_*_dft.csv",),
+        "optimization": (
+            "*_opt_energies*_dft.csv",
+            "*_opt_energies_per_layer.csv",
+        ),
+        "analysis": ("final_structures_dft.csv",),
+    }
+    patterns = legacy_patterns[stage]
+    legacy = legacy or next(
+        (p for pat in patterns for p in root.glob(pat)), None
+    )
+    if legacy:
+        raise ValueError(
+            f"Historical calculator-specific results at {legacy}. Use a fresh calculation directory."
+        )
+    if (
+        stage != "analysis"
+        and expected.get("route") == "ASE"
+        and any(
+            next((root / mode).glob(pat), None)
+            for mode in ("incl", "serr")
+            for pat in ("*/*.d12", "*/*.out")
+        )
+    ):
+        raise ValueError(
+            f"Incompatible CRYSTAL jobs in {root}. Use a fresh calculation directory."
+        )
+    if old is not None:
+        if old != expected:
+            raise ValueError(
+                f"Incompatible calculator provenance in {root} ({stage}). Use a fresh calculation directory."
+            )
+        return
+
+    patterns_by_stage = {
+        "screening": ("*_sp_energies_*.csv",),
+        "optimization": (
+            "*_opt_energies.csv",
+            "incl/*.cif",
+            "serr/*.cif",
+            "incl/*/*.cif",
+            "serr/*/*.cif",
+        ),
+        "analysis": ("final_structures.csv",),
+    }
+    results = (
+        (*patterns_by_stage[stage], "*.cif")
+        if flat_cifs
+        else patterns_by_stage[stage]
+    )
+    if any(next(root.glob(pat), None) for pat in results):
+        raise ValueError(
+            f"Missing calculator provenance for existing {stage} results in {root}. Use a fresh calculation directory."
+        )
+    if record:
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / f"{stage}_provenance.json"
+        with path.open("x", encoding="utf-8") as handle:
+            json.dump(expected, handle, sort_keys=True, indent=2)
+            handle.write("\n")
 
 
 def _normalize_energies(table: pd.DataFrame) -> None:

@@ -34,6 +34,7 @@ from .site_identity import (
     write_sites,
 )
 from .utilities import (
+    _check_stage,
     _normalize_energies,
     _opt_energy_path,
     _validate_energy_csv,
@@ -311,16 +312,14 @@ def _parse_fallback_structure(lines: list[str]) -> Atoms | None:
     return geom
 
 
-def _job_title(parents: int, layers: int, geometry_lines: list[str]) -> str:
-    """Bind serial = parent * layers + layer + 1 to the exact submitted P1 geometry."""
-    digest = hashlib.sha256("\n".join(geometry_lines).encode()).hexdigest()[
-        :32
-    ]
+def _job_title(parents: int, layers: int, input_lines: list[str]) -> str:
+    """Bind serial = parent * layers + layer + 1 to the submitted geometry and calculation settings."""
+    digest = hashlib.sha256("\n".join(input_lines).encode()).hexdigest()[:32]
     return f"CLSTACK1 {parents} {layers} {digest}"
 
 
 def _identified_job(job: Path) -> tuple[list[str], int, int]:
-    """Verify the CLSTACK1 digest against the original numbered input cell."""
+    """Verify the CLSTACK1 digest against both the submitted cell and its settings."""
     if not job.is_file():
         raise ValueError(
             f"Original CRYSTAL .d12 required to restore stacking identities: {job}"
@@ -339,7 +338,7 @@ def _identified_job(job: Path) -> tuple[list[str], int, int]:
         or len(source) < 6 + count
         or source[1:4] != ["CRYSTAL", "0 0 0", "1"]
         or int(source[5]) != count
-        or _job_title(parents, layers, source[1 : 6 + count]) != title
+        or _job_title(parents, layers, source[1:]) != title
     ):
         raise ValueError(
             "CRYSTAL output does not match the original indexed input."
@@ -458,6 +457,8 @@ class Crystal:
         None.
     """
 
+    _stage = "screening"
+
     def __init__(self, post_block: str) -> None:
         """Initialize a CRYSTAL input generator.
 
@@ -468,23 +469,55 @@ class Crystal:
         """
         self._post_block = post_block
 
-    def _convert_one(
-        self,
-        cif_path: Path,
-        output_path: Path | None = None,
-        *,
-        target_layers: int | None = None,
-    ) -> Path:
-        """Convert one CIF file into one CRYSTAL `.d12` file.
+    @property
+    def _provenance(self) -> dict[str, object]:
+        return {
+            "route": "CRYSTAL23",
+            "calculator": "CRYSTAL23",
+            "settings": {"post_block": self._post_block.strip()},
+        }
 
-        Args:
-            cif_path: Input CIF path.
-            output_path: Optional output `.d12` path. Defaults to `None`
-                (writes next to input with `.d12` suffix).
+    def _check_job_settings(self, job: Path) -> str:
+        """Compare the actual submitted level of theory with the requested one."""
+        lines, parents, layers = _identified_job(job)
+        if (
+            "\n".join(lines[6 + parents * layers :])
+            != self._post_block.strip()
+        ):
+            raise ValueError(
+                f"Incompatible calculator settings in {job}. Use a fresh calculation directory."
+            )
 
-        Returns:
-            Path to the generated `.d12` file.
-        """
+        return lines[0]
+
+    def _check_jobs(self, root: Path, stage: str) -> None:
+        _check_stage(root, stage, self._provenance)
+        for mode in ("incl", "serr"):
+            folder = root / mode
+            for job in (*folder.glob("*.d12"), *folder.glob("*/*.d12")):
+                title = self._check_job_settings(job)
+                out = job.with_suffix(".out")
+                if out.is_file():
+                    text = out.read_text(errors="ignore")
+                    if (
+                        "CLSTACK1 " in text
+                        or "TOTAL ENERGY + DISP + GCP" in text
+                    ):
+                        _check_job_echo(text.splitlines(), title)
+            for out in (*folder.glob("*.out"), *folder.glob("*/*.out")):
+                if (
+                    not out.name.lower().startswith("slurm")
+                    and (out.parent == folder or out.stem == out.parent.name)
+                    and not out.with_suffix(".d12").is_file()
+                ):
+                    raise ValueError(
+                        f"Original CRYSTAL .d12 required for {out}."
+                    )
+
+    def _job_input(
+        self, cif_path: Path, out_path: Path, target_layers: int | None
+    ) -> str:
+        """Prepare one input and reject an incompatible existing job before publication."""
         atoms = read_sites(cif_path, p1=True)
         if target_layers is not None:
             atoms = prepare_opt_layers(atoms, target_layers)
@@ -492,7 +525,6 @@ class Crystal:
         if labels is not None:
             index = site_map(labels, atoms.get_chemical_symbols())
             atoms = atoms[index.ravel()]
-        out_path = output_path or cif_path.with_suffix(".d12")
         out = [
             "CRYSTAL",
             "0 0 0",
@@ -504,23 +536,24 @@ class Crystal:
             atoms.numbers, atoms.get_scaled_positions(wrap=False), strict=True
         ):
             out.append(f"{z} {x:.9f} {y:.9f} {fz:.9f}")
+        if self._post_block.strip():
+            out.extend(self._post_block.strip().splitlines())
         title = (
             _job_title(index.shape[0], index.shape[1], out)
             if labels is not None
             else cif_path.stem
         )
-        if target_layers is not None and out_path.with_suffix(".out").exists():
-            old, _, _ = _identified_job(out_path)
-            if old[0] != title:
+        content = "\n".join([title, *out]) + "\n"
+        if out_path.exists():
+            if out_path.read_text() != content:
                 raise ValueError(
-                    f"{out_path}: existing output belongs to a different input geometry. Use a fresh calculation directory or explicitly remove the previous results."
+                    f"{out_path}: incompatible existing CRYSTAL input. Use a fresh calculation directory."
                 )
-        out.insert(0, title)
-        if self._post_block.strip():
-            out.append(self._post_block.strip())
-
-        out_path.write_text("\n".join(out) + "\n")
-        return out_path
+        elif out_path.with_suffix(".out").exists():
+            raise ValueError(
+                f"Missing original input for {out_path.with_suffix('.out')}."
+            )
+        return content
 
     def run(
         self,
@@ -540,40 +573,48 @@ class Crystal:
         Raises:
             FileNotFoundError: If ``input_folder`` does not exist.
         """
-        self._convert_folder(input_folder, output_folder)
+        target = Path(output_folder or input_folder)
+        root = target.parent if target.name in {"incl", "serr"} else target
+        self._prepare_jobs(root, [(Path(input_folder), target, None)])
 
-    def _convert_folder(
-        self,
-        input_folder: str,
-        output_folder: str | None,
-        *,
-        target_layers: int | None = None,
+    def _prepare_jobs(
+        self, root: Path, folders: list[tuple[Path, Path, int | None]]
     ) -> None:
-        """Write one job per CIF, replicating only selected optimisation cells."""
-        in_path = Path(input_folder)
-        if not in_path.exists():
-            raise FileNotFoundError(f"Input folder not found: {in_path}")
-
-        out_path = Path(output_folder) if output_folder else in_path
-        out_path.mkdir(parents=True, exist_ok=True)
-
-        for cif in sorted(in_path.glob("*.cif")):
-            try:
-                subdir = out_path / cif.stem
-                subdir.mkdir(parents=True, exist_ok=True)
-                target = subdir / (cif.stem + ".d12")
-                self._convert_one(
-                    cif, output_path=target, target_layers=target_layers
-                )
-            except ValueError as exc:
-                raise ValueError(
-                    f"Invalid CRYSTAL input {cif}: {exc}"
-                ) from exc
-            except Exception as exc:
-                warnings.warn(
-                    f"CRYSTAL conversion failed for {cif}: {exc}", stacklevel=2
-                )
-                continue
+        """Validate existing jobs in all requested modes before writing any input."""
+        self._check_jobs(root, self._stage)
+        pending: dict[Path, str] = {}
+        for source, target, layers in folders:
+            if not source.is_dir():
+                raise FileNotFoundError(f"Input folder not found: {source}")
+            cifs = sorted(source.glob("*.cif"))
+            stems = {cif.stem for cif in cifs}
+            for job in target.glob("*/*.d12"):
+                if job.stem not in stems:
+                    raise ValueError(
+                        f"Stale CRYSTAL job {job}. Use a fresh calculation directory."
+                    )
+            for cif in cifs:
+                path = target / cif.stem / f"{cif.stem}.d12"
+                try:
+                    content = self._job_input(cif, path, layers)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid CRYSTAL input {cif}: {exc}"
+                    ) from exc
+                except Exception as exc:
+                    warnings.warn(
+                        f"CRYSTAL conversion failed for {cif}: {exc}",
+                        stacklevel=2,
+                    )
+                    continue
+                if not path.exists():
+                    pending[path] = content
+        if pending:
+            _check_stage(root, self._stage, self._provenance, record=True)
+            for path, content in pending.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("x") as handle:
+                    handle.write(content)
 
     def generate_input(
         self,
@@ -585,8 +626,7 @@ class Crystal:
         """Generate CRYSTAL single-point inputs for selected stacking mode(s).
 
         By default, structures are read from the generated ILD/ILS matrix and CRYSTAL
-        input directories are created alongside the matrix using ``dft_serr`` and/or
-        ``dft_incl`` subfolders.
+        jobs are isolated in a subdirectory per structure beside its matrix CIF.
 
         Args:
             cof_name: COF name used for workflow folder naming.
@@ -611,11 +651,20 @@ class Crystal:
             output_base_folder or f"{cof_name}/2_{cof_name}_matrix"
         )
 
-        for mode_tag in mode_tags:
-            self.run(
-                input_folder=f"{input_base_folder_used}/{mode_tag}",
-                output_folder=f"{output_base_folder_used}/dft_{mode_tag}",
+        root = Path(output_base_folder_used)
+        if output_base_folder is None:
+            _check_stage(
+                Path(cof_name) / f"3_{cof_name}_landscape",
+                "screening",
+                self._provenance,
             )
+        self._prepare_jobs(
+            root,
+            [
+                (Path(input_base_folder_used) / tag, root / tag, None)
+                for tag in mode_tags
+            ],
+        )
 
 
 class CrystalSP(Crystal):
@@ -696,7 +745,7 @@ END"""
         self,
         input_folder: str,
         output_csv_dir: str | None = None,
-        output_filename_suffix: str = "_dft",
+        output_filename_suffix: str = "",
         *,
         cof_name: str | None = None,
     ) -> Path:
@@ -710,9 +759,8 @@ END"""
             input_folder: Folder containing CRYSTAL output files.
             output_csv_dir: Optional output directory for the generated energy CSV.
                 Defaults to ``{cof_name}/3_{cof_name}_landscape``.
+            output_filename_suffix: Optional custom filename suffix. The common workflow uses none.
             cof_name: Explicit workflow name for nonstandard input locations.
-            output_filename_suffix: Optional suffix appended to the generated CSV
-                filename before ``.csv``. Defaults to "_dft".
 
         Returns:
             Path to the generated single-point energy CSV.
@@ -720,13 +768,15 @@ END"""
         Raises:
             FileNotFoundError: If no valid CRYSTAL output files are found.
         """
+        if output_filename_suffix.endswith("_dft") or any(
+            sep in output_filename_suffix for sep in ("/", "\\")
+        ):
+            raise ValueError(
+                "Use a custom filename suffix without a path separator or the historical _dft ending."
+            )
         input_path = Path(input_folder)
         folder_tag = input_path.name
-        mode_tag = (
-            folder_tag.replace("dft_", "")
-            if folder_tag.startswith("dft_")
-            else folder_tag
-        )
+        mode_tag = folder_tag
 
         if cof_name is None:
             cof_name = folder_tag
@@ -751,7 +801,6 @@ END"""
             )
 
         csv_dir = Path(output_csv_dir or f"{cof_name}/3_{cof_name}_landscape")
-        csv_dir.mkdir(parents=True, exist_ok=True)
 
         energies_csv_path = (
             csv_dir
@@ -759,6 +808,15 @@ END"""
         )
 
         _validate_energy_csv(energies_csv_path, "structure", "z", "L")
+        self._check_jobs(input_path.parent, "screening")
+        for tag in {mode_tag, "incl", "serr"}:
+            _validate_energy_csv(
+                csv_dir / f"{cof_name}_sp_energies_{tag}.csv",
+                "structure",
+                "z",
+                "L",
+            )
+        _check_stage(csv_dir, "screening", self._provenance)
         rows = []
         failed = []
         for out_path in out_files:
@@ -770,6 +828,7 @@ END"""
             except Exception as exc:
                 failed.append((str(out_path), repr(exc)))
                 continue
+            self._check_job_settings(out_path.with_suffix(".d12"))
             z, L = parse_z_L_from_stem(out_path.stem)
             rows.append(
                 {
@@ -791,6 +850,7 @@ END"""
             raise RuntimeError(
                 f"Incomplete CRYSTAL results; keeping existing {energies_csv_path}. First failure: {failed[0]}"
             )
+        _check_stage(csv_dir, "screening", self._provenance, record=True)
         df.to_csv(energies_csv_path, index=False)
 
         if failed:
@@ -811,8 +871,8 @@ END"""
     ) -> list[Path]:
         """Extract CRYSTAL single-point energies for selected stacking mode(s).
 
-        The method processes ``dft_serr`` and/or ``dft_incl`` output folders and writes
-        mode-specific energy CSV files with the ``_dft`` suffix for subsequent
+        The method processes ``serr`` and/or ``incl`` output folders and writes
+        mode-specific energy CSV files for subsequent
         landscape generation.
 
         Args:
@@ -820,7 +880,7 @@ END"""
             mode: Stacking mode selector: ``"incl"``, ``"serr"``, or ``"both"``.
             output_base_folder: Optional output directory for generated CSV files.
                 Defaults to ``{cof_name}/3_{cof_name}_landscape``.
-            input_base_folder: Optional base folder containing ``dft_{mode}``
+            input_base_folder: Optional base folder containing ``{mode}``
                 subfolders. Defaults to ``{cof_name}/2_{cof_name}_matrix``.
 
         Returns:
@@ -836,9 +896,8 @@ END"""
             mode_tag = Path(folder).name
             csv_paths.append(
                 self.read(
-                    input_folder=f"{input_base_used}/dft_{mode_tag}",
+                    input_folder=f"{input_base_used}/{mode_tag}",
                     output_csv_dir=output_base_folder,
-                    output_filename_suffix="_dft",
                     cof_name=cof_name,
                 )
             )
@@ -858,6 +917,8 @@ class CrystalOpt(Crystal):
     Returns:
         None.
     """
+
+    _stage = "optimization"
 
     def _extract_energy_au(self, text: str) -> float | None:
         """Extract final converged total energy from CRYSTAL output text.
@@ -941,8 +1002,8 @@ END"""
         """Generate CRYSTAL geometry-optimization inputs for selected structures.
 
         By default, selected structures are read from the landscape-selection folders
-        and CRYSTAL optimization inputs are written to ``dft_serr`` and/or
-        ``dft_incl`` subfolders of the normal optimization stage.
+        and CRYSTAL optimization inputs are written to ``serr`` and/or
+        ``incl`` subfolders of the normal optimization stage.
 
         Args:
             cof_name: COF name used for folder naming.
@@ -967,37 +1028,17 @@ END"""
         modes = [
             Path(folder).name for folder in get_mode_folders(cof_name, mode)
         ]
+        root = Path(output_base_folder)
         for tag in modes:
-            folder = Path(output_base_folder) / f"dft_{tag}"
-            for cif in folder.rglob("*.cif"):
+            for cif in (root / tag).glob("*.cif"):
                 check_existing_layers(cif, counts[tag])
-            outputs = self._collect_out_files([folder])
-            jobs = set(folder.rglob("*.d12")) | {
-                p.with_suffix(".d12") for p in outputs
-            }
-            for job in sorted(jobs):
-                try:
-                    src, _, layers = _identified_job(job)
-                    if layers != counts[tag]:
-                        raise ValueError(
-                            f"existing job has {layers} layers, requested {counts[tag]}"
-                        )
-                    output = job.with_suffix(".out")
-                    if output.is_file():
-                        _check_job_echo(
-                            output.read_text(errors="ignore").splitlines(),
-                            src[0],
-                        )
-                except ValueError as exc:
-                    raise ValueError(
-                        f"{job}: {exc}. Use a fresh calculation directory or explicitly remove the previous results."
-                    ) from exc
-        for tag in modes:
-            self._convert_folder(
-                f"{input_base_folder}/{tag}",
-                f"{output_base_folder}/dft_{tag}",
-                target_layers=counts[tag],
-            )
+        self._prepare_jobs(
+            root,
+            [
+                (Path(input_base_folder) / tag, root / tag, counts[tag])
+                for tag in modes
+            ],
+        )
 
     def read(
         self,
@@ -1015,18 +1056,14 @@ END"""
                 CSV. Defaults to ``{cof_name}/4_{cof_name}_optimization``.
 
         Returns:
-            Path to ``{cof_name}_opt_energies_dft.csv``.
+            Path to ``{cof_name}_opt_energies.csv``.
 
         Raises:
             FileNotFoundError: If no valid CRYSTAL output files are found.
         """
         input_path = Path(input_folder)
         folder_tag = input_path.name
-        mode_tag = (
-            folder_tag.replace("dft_", "")
-            if folder_tag.startswith("dft_")
-            else folder_tag
-        )
+        mode_tag = folder_tag
 
         cof_name = folder_tag
         if input_path.parent.name.endswith(
@@ -1046,10 +1083,11 @@ END"""
         csv_dir = Path(
             output_csv_dir or f"{cof_name}/4_{cof_name}_optimization"
         )
-        csv_dir.mkdir(parents=True, exist_ok=True)
 
-        energies_csv_path = _opt_energy_path(csv_dir, cof_name, dft=True)
+        energies_csv_path = _opt_energy_path(csv_dir, cof_name)
 
+        self._check_jobs(input_path.parent, "optimization")
+        _check_stage(csv_dir, "optimization", self._provenance)
         rows: list[dict[str, str | float]] = []
         failed = []
         for out_path in out_files:
@@ -1079,11 +1117,11 @@ END"""
 
         return energies_csv_path
 
-    @staticmethod
     def _energy_row(
-        out_path: Path, text: str, energy_au: float, mode: str
+        self, out_path: Path, text: str, energy_au: float, mode: str
     ) -> dict[str, str | float]:
         """Retain the total and verified atom count for the combined reference."""
+        self._check_job_settings(out_path.with_suffix(".d12"))
         return {
             "structure": out_path.stem,
             "stacking_mode": mode,
@@ -1121,7 +1159,7 @@ END"""
     ) -> list[Path]:
         """Extract CRYSTAL optimization energies for selected stacking mode(s).
 
-        The method reads completed ``dft_serr`` and/or ``dft_incl`` calculations,
+        The method reads completed ``serr`` and/or ``incl`` calculations,
         combines their per-atom energies into one CSV, and preserves rows belonging to
         an unprocessed stacking mode when only one mode is rerun.
 
@@ -1130,12 +1168,12 @@ END"""
             mode: Stacking mode selector: ``"incl"``, ``"serr"``, or ``"both"``.
             output_base_folder: Optional destination directory for the combined energy
                 CSV. Defaults to ``{cof_name}/4_{cof_name}_optimization``.
-            input_base_folder: Optional base folder containing ``dft_{mode}``
+            input_base_folder: Optional base folder containing ``{mode}``
                 subfolders. Defaults to ``{cof_name}/4_{cof_name}_optimization``.
 
         Returns:
             One-element list containing the path to
-            ``{cof_name}_opt_energies_dft.csv``.
+            ``{cof_name}_opt_energies.csv``.
 
         Raises:
             FileNotFoundError: If no valid CRYSTAL output files are found.
@@ -1148,8 +1186,7 @@ END"""
             Path(folder).name for folder in get_mode_folders(cof_name, mode)
         ]
         input_paths = [
-            Path(f"{input_base_folder}/dft_{mode_tag}")
-            for mode_tag in mode_tags
+            Path(f"{input_base_folder}/{mode_tag}") for mode_tag in mode_tags
         ]
         jobs: list[tuple[str, Path]] = []
         for mode_tag, folder in zip(mode_tags, input_paths, strict=True):
@@ -1163,9 +1200,10 @@ END"""
         csv_dir = Path(
             output_base_folder or f"{cof_name}/4_{cof_name}_optimization"
         )
-        csv_dir.mkdir(parents=True, exist_ok=True)
-        energies_csv_path = _opt_energy_path(csv_dir, cof_name, dft=True)
+        energies_csv_path = _opt_energy_path(csv_dir, cof_name)
 
+        self._check_jobs(Path(input_base_folder), "optimization")
+        _check_stage(csv_dir, "optimization", self._provenance)
         rows: list[dict[str, str | float]] = []
         failed = []
         for mode_tag, out_path in jobs:
@@ -1196,8 +1234,8 @@ END"""
 
         return [energies_csv_path]
 
-    @staticmethod
     def _write_energy_table(
+        self,
         path: Path,
         new: pd.DataFrame,
         modes: list[str],
@@ -1215,6 +1253,9 @@ END"""
                 new = pd.concat([new, preserved], ignore_index=True)
         new = new.sort_values(["stacking_mode", "structure"])
         _normalize_energies(new)
+        _check_stage(
+            path.parent, "optimization", self._provenance, record=True
+        )
         new.to_csv(path, index=False)
 
     def extract_structures(
@@ -1262,23 +1303,50 @@ END"""
                 f"No valid .out files found in: {input_path.resolve()} (expected system_name.out)"
             )
 
-        outputs: list[Path] = []
+        out_dir = Path(output_folder) if output_folder else input_path
+        root = out_dir.parent if out_dir.name in {"incl", "serr"} else out_dir
+        if input_path.name in {"incl", "serr"}:
+            self._check_jobs(input_path.parent, "optimization")
+        _check_stage(
+            root, "optimization", self._provenance, flat_cifs=root == out_dir
+        )
+        pending: dict[Path, Atoms] = {}
         for out_path in out_files:
+            self._check_job_settings(out_path.with_suffix(".d12"))
             text = out_path.read_text(errors="ignore")
             lines = text.splitlines()
             structure = _extract_identified_geometry(
                 lines, out_path.with_suffix(".d12")
             )
 
-            out_dir = Path(output_folder) if output_folder else out_path.parent
-            out_dir.mkdir(parents=True, exist_ok=True)
-
             out_cif = out_dir / f"{out_path.stem}.cif"
             check_existing_layers(out_cif, layer_count(structure))
-            write_sites(out_cif, structure)
-            outputs.append(out_cif)
+            if (
+                out_cif.parent == input_path
+                and out_cif.exists()
+                and root == out_dir
+                and (
+                    input_path / out_path.stem / (out_path.stem + ".d12")
+                ).is_file()
+            ):
+                raise ValueError(
+                    f"Cannot replace a possible input CIF at {out_cif}. Choose a separate output_folder."
+                )
+            if out_cif in pending:
+                raise ValueError(f"Duplicate CRYSTAL output for {out_cif}.")
+            pending[out_cif] = structure
 
-        return outputs
+        _check_stage(
+            root,
+            "optimization",
+            self._provenance,
+            record=True,
+            flat_cifs=root == out_dir,
+        )
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for out_cif, structure in pending.items():
+            write_sites(out_cif, structure)
+        return list(pending)
 
     def extract_cif(
         self,
@@ -1289,16 +1357,16 @@ END"""
     ) -> list[Path]:
         """Extract optimized CIF structures for selected stacking mode(s).
 
-        The method processes the ``dft_serr`` and/or ``dft_incl`` optimization output
+        The method processes the ``serr`` and/or ``incl`` optimization output
         folders and reconstructs the final optimized CIF structures in the
-        corresponding DFT optimization folders.
+        corresponding stacking-mode folders, beside the individual job directories.
 
         Args:
             cof_name: COF name used for folder naming.
             mode: Stacking mode selector: ``"incl"``, ``"serr"``, or ``"both"``.
             output_base_folder: Optional output base-folder override. Defaults to
                 ``{cof_name}/4_{cof_name}_optimization``.
-            input_base_folder: Optional base folder containing ``dft_{mode}``
+            input_base_folder: Optional base folder containing ``{mode}``
                 subfolders. Defaults to ``{cof_name}/4_{cof_name}_optimization``.
 
         Returns:
@@ -1316,8 +1384,8 @@ END"""
             mode_tag = Path(folder).name
             outputs.extend(
                 self.extract_structures(
-                    input_folder=f"{input_base_folder}/dft_{mode_tag}",
-                    output_folder=f"{output_base_folder}/dft_{mode_tag}",
+                    input_folder=f"{input_base_folder}/{mode_tag}",
+                    output_folder=f"{output_base_folder}/{mode_tag}",
                 )
             )
         return outputs

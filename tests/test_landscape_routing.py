@@ -52,34 +52,33 @@ def test_landscape_display_keeps_standard_outputs(
 
 
 @pytest.mark.unit
-def test_landscape_run_uses_dft_csv_when_enabled(
+def test_landscape_run_uses_common_csv_for_both_modes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """This test ensures run checks _dft CSV names and forwards dft=True."""
+    """Both calculation routes use the common mode-specific CSV names."""
     base = tmp_path / "cof-1" / "3_cof-1_landscape"
     (base / "serr").mkdir(parents=True)
     (base / "incl").mkdir(parents=True)
-    (base / "cof-1_sp_energies_serr_dft.csv").write_text(
+    (base / "cof-1_sp_energies_serr.csv").write_text(
         (
             "structure,z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
         ),
         encoding="utf-8",
     )
-    (base / "cof-1_sp_energies_incl_dft.csv").write_text(
+    (base / "cof-1_sp_energies_incl.csv").write_text(
         (
             "structure,z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
         ),
         encoding="utf-8",
     )
 
-    calls: list[tuple[str, bool]] = []
+    calls: list[str] = []
 
     def fake_run(
         _self: cl.Landscape,
         input_folder: str,
         cof_name: str | None = None,
-        dft: bool = False,
         output_folder: str | None = None,
         colorscheme: str = "viridis",
         rel_energy_max: float | None = None,
@@ -103,7 +102,7 @@ def test_landscape_run_uses_dft_csv_when_enabled(
             show_title_block,
             show,
         )
-        calls.append((input_folder, dft))
+        calls.append(input_folder)
 
     monkeypatch.setattr(cl.Landscape, "_plot_single_mode", fake_run)
 
@@ -111,38 +110,35 @@ def test_landscape_run_uses_dft_csv_when_enabled(
         cof_name="cof-1",
         mode="both",
         input_folder=str(base),
-        dft=True,
         show=False,
     )
 
     assert calls == [
-        (str(base / "serr"), True),
-        (str(base / "incl"), True),
+        str(base / "serr"),
+        str(base / "incl"),
     ]
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("dft", "method_label", "expected"),
+    ("method_label", "expected"),
     [
-        (False, None, []),
-        (False, "EMT", ["Level of Theory: EMT"]),
-        (True, "unused", ["Level of Theory: DFT"]),
+        (None, []),
+        ("EMT", ["Level of Theory: EMT"]),
+        ("CRYSTAL23", ["Level of Theory: CRYSTAL23"]),
     ],
 )
 def test_landscape_level_of_theory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    dft: bool,
     method_label: str | None,
     expected: list[str],
 ) -> None:
-    """The title block uses DFT or an explicit ASE label, with extra calculator metadata."""
+    """The title block uses the explicit method label for either calculation route."""
     monkeypatch.chdir(tmp_path)
     base = Path("cof/3_cof_landscape")
     (base / "incl").mkdir(parents=True)
-    suffix = "_dft" if dft else ""
-    (base / f"cof_sp_energies_incl{suffix}.csv").write_text(
+    (base / "cof_sp_energies_incl.csv").write_text(
         (
             "z,L,energy_eV,calculator,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
             "3,0,1,old,1,1,0.0\n"
@@ -164,7 +160,6 @@ def test_landscape_level_of_theory(
     cl.Landscape().run(
         "cof",
         mode="incl",
-        dft=dft,
         method_label=method_label,
         show_title_block=True,
         show=False,

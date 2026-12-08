@@ -39,8 +39,10 @@ class _DummyAtoms:
 def test_single_point_run_routes_both_modes(
     monkeypatch: pytest.MonkeyPatch,
     options: dict[str, str],
+    tmp_path: Path,
 ) -> None:
     """This test ensures the public SinglePoint.run API preserves mode routing."""
+    monkeypatch.chdir(tmp_path)
     calls: list[tuple[str, str | None]] = []
     backend = EMT()
     monkeypatch.setattr(calc_mod, "_default_mace", lambda: backend)
@@ -165,7 +167,10 @@ def test_default_factory_preserves_head_presets(
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("mace.calculators.mace_mp", fake_mace_mp)
-    cl.SinglePoint(calculator_kwargs=options)
+    sp = cl.SinglePoint(calculator_kwargs=options)
+    settings = calc_mod._ase_provenance(sp.calc, options)["settings"]
+    assert isinstance(settings, dict)
+    assert settings["mace"] == captured
     assert captured["model"] == "mh-1"
     assert captured["default_dtype"] == "float64"
     assert captured["device"] == "cpu"
@@ -425,13 +430,18 @@ def test_geometry_opt_run_routes_both_modes(
     calls: list[tuple[str, str]] = []
 
     def record_process(
-        input_folder: str, output_folder: str, *, target_layers: int
+        input_folder: str,
+        output_folder: str,
+        *,
+        target_layers: int,
+        provenance: dict[str, object],
     ) -> dict[str, bool]:
         assert target_layers == 2
+        assert provenance["route"] == "ASE"
         calls.append((input_folder, output_folder))
         return {"candidate": Path(input_folder).name == "incl"}
 
-    monkeypatch.setattr(opt, "process_cifs", record_process)
+    monkeypatch.setattr(opt, "_process_cifs", record_process)
     assert opt.run(cof_name="cof-a", save_opt_energies_csv=False) is None  # type: ignore[func-returns-value]
 
     assert calls == [
@@ -1119,6 +1129,17 @@ def test_periodic_stage4_cell(
         )
         np.testing.assert_allclose(delta, np.rint(delta), atol=1e-12)
     assert source.read_bytes() == original
+    saved_files = {p: p.read_bytes() for p in output.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="Incompatible calculator provenance"):
+        GeometryOpt(calculator=EMT(), fmax=0.02).run(
+            "x",
+            "serr" if mode == "incl" else "incl",
+            str(output),
+            str(folder.parent),
+        )
+    assert {
+        p: p.read_bytes() for p in output.rglob("*") if p.is_file()
+    } == saved_files
     if target != layers:
         saved = result.read_bytes()
         with pytest.raises(ValueError, match="fresh calculation directory"):
@@ -1175,3 +1196,79 @@ def test_reject_historical_energy_tables(tmp_path, filename) -> None:
             )
     assert path.read_bytes() == original
     assert list(tmp_path.glob("*.csv")) == [path]
+
+
+def test_stage_provenance_across_modes_and_routes(
+    tmp_path, monkeypatch
+) -> None:
+    """Different stages can use different methods; a stage cannot switch methods."""
+    monkeypatch.chdir(tmp_path)
+    matrix = Path("c/2_c_matrix")
+    for tag in ("incl", "serr"):
+        folder = matrix / tag
+        folder.mkdir(parents=True)
+        write(
+            folder / f"c_z30_L000_{tag}.cif",
+            Atoms("Cu", cell=[4, 4, 4], pbc=True),
+        )
+    sp = SinglePoint(calculator="emt", calculator_kwargs={"asap_cutoff": True})
+    sp.run("c", "incl")
+    # Equivalent instance and factory configuration, including effective defaults.
+    SinglePoint(calculator=EMT(asap_cutoff=True)).run("c", "serr")
+    energy = Path("c/3_c_landscape/c_sp_energies_incl.csv")
+    results = {p: p.read_bytes() for p in energy.parent.iterdir()}
+    for tag in ("incl", "serr"):
+        with pytest.raises(ValueError, match="Incompatible calculator"):
+            SinglePoint(calculator=EMT()).run("c", tag)
+        with pytest.raises(ValueError, match="Incompatible calculator"):
+            cl.CrystalSP().generate_input("c", tag)
+    assert {p: p.read_bytes() for p in energy.parent.iterdir()} == results
+    assert not list(matrix.rglob("*.d12"))
+
+    # A different route is eligible for the independent optimization stage.
+    from coflandscaper._internal.site_identity import SITE_ID, write_sites
+
+    selected = energy.parent / "selection/incl"
+    selected.mkdir(parents=True)
+    atoms = Atoms("Cu", cell=[4, 4, 4], pbc=True)
+    atoms.new_array(SITE_ID, np.array(["CuCL0L0P1N1"]))
+    write_sites(selected / "chosen.cif", atoms)
+    opt = cl.CrystalOpt()
+    opt.generate_input("c", "incl")
+    root = Path("c/4_c_optimization")
+    submitted = root / "incl/chosen/chosen.d12"
+    previous = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert submitted in previous
+    with pytest.raises(ValueError, match="Incompatible"):
+        GeometryOpt(calculator=EMT()).run(
+            "c", "serr", save_opt_energies_csv=False
+        )
+    with pytest.raises(ValueError, match="Incompatible"):
+        cl.CrystalOpt(functional="PBE").generate_input("c", "serr")
+    assert {
+        p: p.read_bytes() for p in root.rglob("*") if p.is_file()
+    } == previous
+
+    stamp = energy.parent / "screening_provenance.json"
+    stamp.unlink()
+    with pytest.raises(ValueError, match="Missing calculator provenance"):
+        sp.run("c", "serr")
+    assert not stamp.exists()
+    assert energy.read_bytes() == results[energy]
+
+
+def test_removed_routing_keyword() -> None:
+    methods = (
+        cl.Landscape.run,
+        cl.SelectCofs.run,
+        cl.AnalyzeStacking.run,
+        cl.AnalyzeStacking.analyze,
+        cl.VisualizeCOF.visualize_cof,
+        cl.PXRD.run,
+        cl.PXRD.extract_peaks,
+        cl.PXRD.extract_peak_regions,
+        cl.PXRD.plot_sim,
+        cl.PXRD.plot_sim_vs_exp,
+    )
+    for method in methods:
+        assert "dft" not in inspect.signature(method).parameters

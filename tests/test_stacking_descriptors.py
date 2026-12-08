@@ -258,6 +258,9 @@ def test_multilayer_analysis_view_and_pxrd(tmp_path, monkeypatch) -> None:
     cif = folder / "sample.cif"
     a = bilayer((1, 0), (-1, 0))
     write_sites(cif, a)
+    (base / "optimization_provenance.json").write_text(
+        '{"route":"CRYSTAL23","calculator":"CRYSTAL23","settings":{"post_block":"fixture"}}'
+    )
     table = base / "demo_opt_energies.csv"
     header = "structure,stacking_mode,n_atoms,energy_eV,energy_eV_per_atom,energy_rel_eV_per_atom\n"
     table.write_text(header + "sample,incl,8,-16,-2,0\n")
@@ -289,10 +292,7 @@ def test_multilayer_analysis_view_and_pxrd(tmp_path, monkeypatch) -> None:
     view.show.assert_called_once()
     pxrd = cl.PXRD()
     assert (
-        pxrd._load_stacking_values(
-            "demo", "opt", "incl", "sample.cif", dft=False
-        )
-        is None
+        pxrd._load_stacking_values("demo", "opt", "incl", "sample.cif") is None
     )
     xy = Path(pxrd.run("demo", "incl")["incl"]) / "sample.xy"
     assert np.loadtxt(xy)[:, 1].max() > 0

@@ -242,37 +242,33 @@ def test_energy_source_and_stale_selection(
     for z in (30, 34):
         (matrix / f"c_z{z}_L000_incl.cif").touch()
     ase = root / "c_sp_energies_incl.csv"
-    dft = root / "c_sp_energies_incl_dft.csv"
+    alternative = root / "custom.csv"
     ase.write_text(
         "z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
         "3.0,0,-2,1,-2,0.0\n"
         "3.4,0,-1,1,-1,1.0\n"
     )
-    dft.write_text(
+    alternative.write_text(
         "z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
         "3.0,0,-1,1,-1,1.0\n"
         "3.4,0,-2,1,-2,0.0\n"
     )
     selector = cl.SelectCofs()
 
-    def select(
-        output: str, *, use_dft: bool = False, explicit: Path | None = None
-    ) -> list[str]:
+    def select(output: str, *, explicit: Path | None = None) -> list[str]:
         selector.run(
             "c",
             "incl",
             input_folder=str(matrix),
             output_folder=output,
-            dft=use_dft,
             energy_csv=explicit,
         )
         return [p.name for p in Path(output).glob("*.cif")]
 
     assert select("a") == ["c_z30_L000_incl.cif"]
-    assert select("b", use_dft=True) == ["c_z34_L000_incl.cif"]
-    assert select("b", explicit=dft) == ["c_z34_L000_incl.cif"]
+    assert select("b", explicit=alternative) == ["c_z34_L000_incl.cif"]
     with pytest.raises(ValueError, match="stale CIFs"):
-        select("a", explicit=dft)
+        select("a", explicit=alternative)
     assert [p.name for p in Path("a").iterdir()] == ["c_z30_L000_incl.cif"]
 
 

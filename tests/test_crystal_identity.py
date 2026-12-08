@@ -60,7 +60,8 @@ def test_identified_crystal_job(tmp_path: Path, *, cartesian: bool) -> None:
     source = tmp_path / "s.cif"
     write_sites(source, atoms[[3, 0, 1, 2]])
     reader = CrystalOpt()
-    job = reader._convert_one(source)
+    job = tmp_path / "s.d12"
+    job.write_text(reader._job_input(source, job, None))
     title = job.read_text().splitlines()[0]
     initial = fraction_block(frac, [2, 0, 1, 3])
     final = frac + np.array(
@@ -75,16 +76,40 @@ def test_identified_crystal_job(tmp_path: Path, *, cartesian: bool) -> None:
     ]
     if cartesian:
         lines += cart_block(final, orders[::-1])
-    out = tmp_path / "s.out"
+    mode = tmp_path / "opt/incl"
+    directory = mode / "s"
+    directory.mkdir(parents=True)
+    job = job.rename(directory / job.name)
+    out = directory / "s.out"
     out.write_text("\n".join(lines))
-    (path,) = reader.extract_structures(
-        str(tmp_path), str(tmp_path / "results")
+    (path,) = reader.extract_cif(
+        "c", "incl", input_base_folder=str(mode.parent)
     )
+    assert path == mode / "s.cif"
+    assert not (directory / "s.cif").exists()
+    assert {p.name for p in directory.iterdir()} == {"s.d12", "s.out"}
     result = read_sites(path, required=True)
     assert result.arrays[SITE_ID].tolist() == labels
     np.testing.assert_allclose(
         result.get_scaled_positions(), final, atol=1e-12
     )
+    from coflandscaper import AnalyzeStacking
+
+    assert AnalyzeStacking()._collect_cifs(mode) == [str(path)]
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match="Incompatible calculator"):
+        CrystalOpt(shrink="1 1 1").extract_cif(
+            "c", "incl", input_base_folder=str(mode.parent)
+        )
+    assert path.read_bytes() == original
+    # A different level of theory with identical coordinates cannot reuse the output.
+    foreign = tmp_path / "foreign.d12"
+    foreign.write_text(
+        CrystalOpt(functional="PBE")._job_input(source, foreign, None)
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        dft._extract_identified_geometry(lines, foreign)
+
     for broken in (
         [
             title,

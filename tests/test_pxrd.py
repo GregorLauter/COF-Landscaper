@@ -49,7 +49,7 @@ def test_run_default_routing_both_modes(
 
     monkeypatch.setattr(cl.PXRD, "produce_xy", fake_produce_xy)
 
-    outputs = pxrd.run(cof_name="cof-a", mode="both", dft=False)
+    outputs = pxrd.run(cof_name="cof-a", mode="both")
 
     assert outputs == {
         "serr": "cof-a/5_cof-a_analysis/pxrd_xy/serr",
@@ -92,7 +92,6 @@ def test_run_custom_parent_folder_routing(
     outputs = pxrd.run(
         cof_name="cof-a",
         mode="both",
-        dft=True,
         input_folder="my_inputs",
         output_folder="my_outputs",
     )
@@ -102,8 +101,8 @@ def test_run_custom_parent_folder_routing(
         "incl": "my_outputs/incl",
     }
     assert calls == [
-        (Path("my_inputs/dft_serr"), Path("my_outputs/serr")),
-        (Path("my_inputs/dft_incl"), Path("my_outputs/incl")),
+        (Path("my_inputs/serr"), Path("my_outputs/serr")),
+        (Path("my_inputs/incl"), Path("my_outputs/incl")),
     ]
 
 
@@ -170,10 +169,10 @@ def shown_figures(monkeypatch: pytest.MonkeyPatch) -> list[Figure]:
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("source", "stage", "dft"),
+    ("source", "stage"),
     [
-        ("opt", "5_cof-b_analysis", False),
-        ("postopt", "7_cof-b_postanalysis", True),
+        ("opt", "5_cof-b_analysis"),
+        ("postopt", "7_cof-b_postanalysis"),
     ],
 )
 def test_plot_sim_default_routing(
@@ -183,29 +182,25 @@ def test_plot_sim_default_routing(
     shown_figures: list[Figure],
     source: str,
     stage: str,
-    *,
-    dft: bool,
 ) -> None:
     """Plot each mode's complete exported profile at the requested limits."""
     monkeypatch.chdir(tmp_path)
     pxrd = cl.PXRD()
     root = Path("cof-b") / stage
-    suffix = "_dft" if dft else ""
     for selected_mode in ("serr", "incl"):
-        xy_dir = root / f"pxrd_xy{suffix}" / selected_mode
+        xy_dir = root / "pxrd_xy" / selected_mode
         xy_dir.mkdir(parents=True)
         np.savetxt(xy_dir / "structure-a.xy", exported_xy)
 
     outputs = pxrd.plot_sim(
         cof_name="cof-b",
         source=source,
-        dft=dft,
         xlim=(4, 6),
         show_stacking_values=False,
     )
 
     assert outputs == [
-        str(root / "pxrd_plots/simulated" / mode / f"structure-a{suffix}.pdf")
+        str(root / "pxrd_plots/simulated" / mode / "structure-a.pdf")
         for mode in ("serr", "incl")
     ]
     for figure, output in zip(shown_figures, outputs, strict=True):
@@ -731,7 +726,7 @@ def test_extract_peak_regions_normalizes_per_region_and_tracks_source(
     assert (
         peak_data["sample"] is pxrd._peak_data_by_structure["serr", "sample"]
     )
-    assert pxrd._peak_workflow == (Path("cof-a").resolve(), "postopt", False)
+    assert pxrd._peak_workflow == (Path("cof-a").resolve(), "postopt")
     structure_data = peak_data["sample"]
     assert list(structure_data.columns) == [
         "region",
@@ -870,14 +865,24 @@ def test_sim_peak_centroid_and_median_scale_factor() -> None:
         )
 
 
+def _ase_stage(folder: Path) -> None:
+    (folder / "optimization_provenance.json").write_text(
+        '{"route":"ASE","calculator":"ase.calculators.emt.EMT","settings":{"parameters":{"asap_cutoff":false}}}'
+    )
+
+
 def _record_scaling_inputs(
     pxrd: cl.PXRD, root: Path, tag: str, stem: str
 ) -> None:
+    _ase_stage(root / f"4_{root.name}_optimization")
     cif = root / f"4_{root.name}_optimization" / tag / f"{stem}.cif"
     xy = root / f"5_{root.name}_analysis" / "pxrd_xy" / tag / f"{stem}.xy"
     xy.parent.mkdir(parents=True, exist_ok=True)
     xy.write_text("4 100")
     pxrd._scaling_inputs[tag, stem] = (
+        hashlib.sha256(
+            (cif.parent.parent / "optimization_provenance.json").read_bytes()
+        ).digest(),
         hashlib.sha256(cif.read_bytes()).digest(),
         hashlib.sha256(xy.read_bytes()).digest(),
     )
@@ -910,7 +915,7 @@ def test_generate_scaled_cif_scales_in_plane_vectors(
     original = prepare_opt_layers(original, layers)
     write_sites(source_path, original)
     pxrd = cl.PXRD()
-    pxrd._peak_workflow = (tmp_path / "cof-a", "opt", False)
+    pxrd._peak_workflow = (tmp_path / "cof-a", "opt")
     pxrd._peak_data_by_structure = {
         ("serr", "original_structure"): pd.DataFrame(
             {
@@ -987,7 +992,7 @@ def test_scaling_warnings(
     folder.mkdir(parents=True)
     write(folder / "sample.cif", Atoms("C", cell=[10, 10, 15], pbc=True))
     pxrd = cl.PXRD()
-    pxrd._peak_workflow = (tmp_path / "cof", "opt", False)
+    pxrd._peak_workflow = (tmp_path / "cof", "opt")
     pxrd._peak_data_by_structure = {
         ("incl", "sample"): pd.DataFrame({"region": [1]})
     }
@@ -1021,8 +1026,9 @@ def test_generate_scaled_cif_requires_peak_data_and_explicit_source(
     monkeypatch.chdir(tmp_path)
     source_dir = tmp_path / "cof-a" / "4_cof-a_optimization" / "serr"
     source_dir.mkdir(parents=True)
+    _ase_stage(source_dir.parent)
     pxrd = cl.PXRD()
-    pxrd._peak_workflow = (tmp_path / "cof-a", "opt", False)
+    pxrd._peak_workflow = (tmp_path / "cof-a", "opt")
     pxrd._peak_data_by_structure = {
         ("serr", "b"): pd.DataFrame({"region": [1]}),
     }
@@ -1061,7 +1067,7 @@ def test_generate_scaled_cif_uses_selected_scale_regions(
             "relative_intensity": [np.nan, np.nan],
         }
     )
-    pxrd._peak_workflow = (tmp_path / "cof-a", "opt", False)
+    pxrd._peak_workflow = (tmp_path / "cof-a", "opt")
     pxrd._peak_data_by_structure = {("serr", "structure"): peak_data}
     captured: list[pd.DataFrame] = []
 
@@ -1089,8 +1095,8 @@ def test_plot_sim_vs_exp_rejects_stale_peak_data_source() -> None:
     pxrd._peak_data_by_structure = {
         ("serr", "sample"): pd.DataFrame({"region": [1]})
     }
-    pxrd._peak_workflow = (Path("cof-a").resolve(), "opt", False)
-    with pytest.raises(ValueError, match="different COF, source"):
+    pxrd._peak_workflow = (Path("cof-a").resolve(), "opt")
+    with pytest.raises(ValueError, match="different COF or structure source"):
         pxrd.plot_sim_vs_exp(
             "cof-a", mode="serr", source="postopt", show=False
         )
@@ -1117,7 +1123,7 @@ def test_plot_region_selector_requires_current_peak_data(
             {"region": [1], "region_min": [3.0], "region_max": [5.0]}
         )
     }
-    pxrd._peak_workflow = (Path("cof-a").resolve(), "opt", False)
+    pxrd._peak_workflow = (Path("cof-a").resolve(), "opt")
     with pytest.raises(ValueError, match="does not exist"):
         pxrd.plot_sim_vs_exp(
             "cof-a",
@@ -1398,17 +1404,18 @@ def test_shared_stems_and_scaling_provenance(
         cif.parent.mkdir(parents=True)
         write(cif, Atoms("C", cell=[5, 5, 6], pbc=True))
 
-    def extract(*, source: str = "opt", dft: bool = False) -> None:
+    def extract(*, source: str = "opt") -> None:
         result = pxrd.extract_peak_regions(
             "sample",
             "both",
             [(4, 6)],
             xy_folder=root / "pxrd_xy",
             source=source,
-            dft=dft,
         )
         assert {"serr/same", "incl/same"} <= result.keys()
 
+    stage = Path("sample/4_sample_optimization")
+    _ase_stage(stage)
     extract()
     regions, summary = pxrd.peak_position_diagnostics()
     assert len(summary) == 4
@@ -1434,14 +1441,22 @@ def test_shared_stems_and_scaling_provenance(
         pytest.raises(ValueError, match="provenance"),
     ):
         pxrd.generate_scaled_cif("sample", "incl")
-    for source, dft in [("postopt", False), ("opt", True)]:
-        extract(source=source, dft=dft)
-        with pytest.raises(ValueError, match="this COF"):
-            pxrd.generate_scaled_cif("sample", "incl")
+    extract(source="postopt")
+    with pytest.raises(ValueError, match="optimized ASE"):
+        pxrd.generate_scaled_cif("sample", "incl")
+    marker = stage / "optimization_provenance.json"
+    marker.unlink()
+    extract()
+    with pytest.raises(ValueError, match="provenance"):
+        pxrd.generate_scaled_cif("sample", "incl")
+    marker.write_text(
+        '{"route":"CRYSTAL23","calculator":"CRYSTAL23","settings":{"post_block":"BASISSET"}}'
+    )
+    with pytest.raises(ValueError, match="provenance"):
+        pxrd.generate_scaled_cif("sample", "incl")
     plots = pxrd.plot_sim_vs_exp(
         "sample",
         "both",
-        dft=True,
         exp_xy_file=exp,
         simulated_xy_folder=root / "pxrd_xy",
         output_folder="plots",
@@ -1451,6 +1466,6 @@ def test_shared_stems_and_scaling_provenance(
     )
     assert not shown_figures
     for tag in ("incl", "serr"):
-        out = Path("plots") / tag / "same_dft_region1.pdf"
+        out = Path("plots") / tag / "same_region1.pdf"
         assert str(out) in plots
         assert out.is_file()

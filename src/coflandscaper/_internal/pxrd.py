@@ -32,6 +32,7 @@ from pymatgen.core import Structure
 from scipy.optimize import curve_fit
 
 from .site_identity import read_sites, write_sites
+from .utilities import _read_provenance
 
 if TYPE_CHECKING:
     from ase.atoms import Atoms
@@ -103,8 +104,10 @@ class PXRD:
         self._wavelength = wavelength
         self._two_theta_range = two_theta_range
         self._peak_data_by_structure: dict[tuple[str, str], pd.DataFrame] = {}
-        self._peak_workflow: tuple[Path, str, bool] | None = None
-        self._scaling_inputs: dict[tuple[str, str], tuple[bytes, bytes]] = {}
+        self._peak_workflow: tuple[Path, str] | None = None
+        self._scaling_inputs: dict[
+            tuple[str, str], tuple[bytes, bytes, bytes]
+        ] = {}
         self._simulated_structures: set[tuple[str, str]] = set()
 
     def _resolve_modes(self, mode: str) -> list[str]:
@@ -295,7 +298,6 @@ class PXRD:
         self,
         cof_name: str,
         mode: str = "both",
-        dft: bool = False,
         source: str = "opt",
         input_folder: str | Path | None = None,
         output_folder: str | Path | None = None,
@@ -320,8 +322,6 @@ class PXRD:
             cof_name: COF name used for default path construction.
             mode: Stacking mode selector: ``"incl"``, ``"serr"``, or ``"both"``.
                 Defaults to ``"both"``.
-            dft: If ``True``, use the DFT-specific default input and PXRD output
-                folders. Defaults to ``False``.
             source: Structure source: ``"opt"`` for normally optimized structures or
                 ``"postopt"`` for fixed-cell postoptimized structures. Defaults to
                 ``"opt"``.
@@ -348,21 +348,17 @@ class PXRD:
 
         outputs: dict[str, str] = {}
         default_xy_root = Path(
-            f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}/"
-            f"{'pxrd_xy_dft' if dft else 'pxrd_xy'}"
+            f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}/pxrd_xy"
         )
         for selected_mode in modes:
             if input_folder is None:
                 cif_dir = Path(
-                    f"{cof_name}/{input_root_template.format(cof_name=cof_name)}/"
-                    f"{f'dft_{selected_mode}' if dft else selected_mode}"
+                    f"{cof_name}/{input_root_template.format(cof_name=cof_name)}/{selected_mode}"
                 )
             elif len(modes) == 1:
                 cif_dir = Path(input_folder)
             else:
-                cif_dir = Path(input_folder) / (
-                    f"dft_{selected_mode}" if dft else selected_mode
-                )
+                cif_dir = Path(input_folder) / selected_mode
 
             output_root = (
                 default_xy_root
@@ -778,7 +774,6 @@ class PXRD:
         self,
         cof_name: str,
         mode: str = "both",
-        dft: bool = False,
         source: str = "opt",
         xy_folder: str | Path | None = None,
         output_folder: str | Path | None = None,
@@ -802,7 +797,6 @@ class PXRD:
             cof_name: COF name used for default path construction.
             mode: Stacking mode selector: ``"incl"``, ``"serr"``, or ``"both"``.
                 Defaults to ``"both"``.
-            dft: If ``True``, use the DFT-specific PXRD folders. Defaults to ``False``.
             source: PXRD source: ``"opt"`` or ``"postopt"``. Defaults to ``"opt"``.
             xy_folder: Optional root folder containing simulated XY mode folders.
                 Defaults to the source-specific PXRD XY root.
@@ -827,12 +821,10 @@ class PXRD:
         modes = self._resolve_modes(mode)
         _, analysis_root_template = self._resolve_source(source)
         default_xy_root = Path(
-            f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}/"
-            f"{'pxrd_xy_dft' if dft else 'pxrd_xy'}"
+            f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}/pxrd_xy"
         )
         default_output_root = Path(
-            f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}/"
-            f"{'pxrd_peaks_dft' if dft else 'pxrd_peaks'}"
+            f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}/pxrd_peaks"
         )
 
         outputs: dict[str, pd.DataFrame] = {}
@@ -1032,7 +1024,6 @@ class PXRD:
         cof_name: str,
         mode: str,
         peak_range: tuple[float, float],
-        dft: bool = False,
         source: str = "opt",
         xy_folder: str | Path | None = None,
     ) -> pd.DataFrame:
@@ -1042,8 +1033,6 @@ class PXRD:
             cof_name: COF name used for default path construction.
             mode: Stacking mode selector: ``"incl"``, ``"serr"``, or ``"both"``.
             peak_range: Lower and upper 2-theta limits defining the region.
-            dft: If ``True``, use DFT-specific simulated PXRD folders. Defaults to
-                ``False``.
             source: PXRD source: ``"opt"`` or ``"postopt"``. Defaults to ``"opt"``.
             xy_folder: Optional root folder for simulated XY files.
 
@@ -1056,8 +1045,7 @@ class PXRD:
         modes = self._resolve_modes(mode)
         _, analysis_root_template = self._resolve_source(source)
         default_xy_root = Path(
-            f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}/"
-            f"{'pxrd_xy_dft' if dft else 'pxrd_xy'}"
+            f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}/pxrd_xy"
         )
         xy_root = default_xy_root if xy_folder is None else Path(xy_folder)
         rows: list[dict[str, float | str]] = []
@@ -1175,7 +1163,6 @@ class PXRD:
         cof_name: str,
         mode: str,
         peak_regions: list[tuple[float, float]],
-        dft: bool = False,
         source: str = "opt",
         exp_xy_file: str | Path | None = None,
         xy_folder: str | Path | None = None,
@@ -1201,8 +1188,6 @@ class PXRD:
             cof_name: COF name used for default path construction.
             mode: Stacking mode selector: ``"incl"``, ``"serr"``, or ``"both"``.
             peak_regions: User-defined list of ``(lower, upper)`` 2-theta intervals.
-            dft: If ``True``, use DFT-specific simulated PXRD folders. Defaults to
-                ``False``.
             source: PXRD source: ``"opt"`` or ``"postopt"``. Defaults to ``"opt"``.
             exp_xy_file: Optional experimental ``.xy`` file. Defaults to automatic
                 discovery from ``experimental_pxrd/``.
@@ -1244,7 +1229,6 @@ class PXRD:
                 cof_name=cof_name,
                 mode=mode,
                 peak_range=(lower, upper),
-                dft=dft,
                 source=source,
                 xy_folder=xy_folder,
             )
@@ -1320,17 +1304,23 @@ class PXRD:
         }
         _, analysis_root_template = self._resolve_source(source)
         output_root = Path(
-            f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}/"
-            f"{'pxrd_peaks_dft' if dft else 'pxrd_peaks'}"
+            f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}/pxrd_peaks"
         )
         for (tag, stem), data in peak_data_by_structure.items():
             mode_output = output_root / tag
             mode_output.mkdir(parents=True, exist_ok=True)
             data.to_csv(mode_output / f"{stem}_regions.csv", index=False)
         self._peak_data_by_structure = peak_data_by_structure
-        self._peak_workflow = (Path(cof_name).resolve(), source, dft)
+        self._peak_workflow = (Path(cof_name).resolve(), source)
         self._scaling_inputs = {}
-        if source == "opt" and not dft:
+        opt_root = Path(cof_name) / f"4_{cof_name}_optimization"
+        provenance = (
+            _read_provenance(opt_root, "optimization")
+            if source == "opt"
+            else None
+        )
+        if provenance and provenance["route"] == "ASE":
+            stamp = _fingerprint(opt_root / "optimization_provenance.json")
             xy_root = (
                 Path(xy_folder)
                 if xy_folder is not None
@@ -1345,6 +1335,7 @@ class PXRD:
                 )
                 if cif.is_file():
                     self._scaling_inputs[tag, stem] = (
+                        stamp,
                         _fingerprint(cif),
                         _fingerprint(xy_root / tag / f"{stem}.xy"),
                     )
@@ -1475,9 +1466,16 @@ class PXRD:
             raise ValueError(
                 "No peak-region data available. Run extract_peak_regions() first."
             )
-        if self._peak_workflow != (Path(cof_name).resolve(), "opt", False):
+        provenance = _read_provenance(
+            Path(cof_name) / f"4_{cof_name}_optimization", "optimization"
+        )
+        if (
+            self._peak_workflow != (Path(cof_name).resolve(), "opt")
+            or not provenance
+            or provenance.get("route") != "ASE"
+        ):
             raise ValueError(
-                "Scaling requires peak regions from this COF's optimized ASE workflow (source='opt', dft=False)."
+                "Scaling requires peak regions from this COF's optimized ASE workflow (source='opt') with verified ASE calculator provenance."
             )
         if source_cif is not None and (
             Path(source_cif).name != source_cif
@@ -1566,7 +1564,14 @@ class PXRD:
                 )
                 if not xy.is_file() or self._scaling_inputs.get(
                     (selected_mode, structure)
-                ) != (_fingerprint(source_path), _fingerprint(xy)):
+                ) != (
+                    _fingerprint(
+                        optimization_dir.parent
+                        / "optimization_provenance.json"
+                    ),
+                    _fingerprint(source_path),
+                    _fingerprint(xy),
+                ):
                     raise ValueError(
                         f"Cannot verify scaling provenance for {selected_mode}/{structure}: the optimized CIF or corresponding XY is missing, different or has changed since extraction."
                     )
@@ -1647,7 +1652,6 @@ class PXRD:
         self,
         cof_name: str,
         mode: str = "both",
-        dft: bool = False,
         source: str = "opt",
         xy_folder: str | Path | None = None,
         output_folder: str | Path | None = None,
@@ -1666,8 +1670,6 @@ class PXRD:
             cof_name: COF name used for default path construction.
             mode: Stacking mode selector: ``"incl"``, ``"serr"``, or ``"both"``.
                 Defaults to ``"both"``.
-            dft: If ``True``, use DFT-specific simulated PXRD folders. Defaults to
-                ``False``.
             source: PXRD source: ``"opt"`` or ``"postopt"``. Defaults to ``"opt"``.
             xy_folder: Optional root folder containing simulated XY files.
             output_folder: Optional root folder for generated PDFs.
@@ -1683,8 +1685,7 @@ class PXRD:
         modes = self._resolve_modes(mode)
         _, analysis_root_template = self._resolve_source(source)
         default_xy_root = Path(
-            f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}/"
-            f"{'pxrd_xy_dft' if dft else 'pxrd_xy'}"
+            f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}/pxrd_xy"
         )
         if output_folder is None:
             output_root = Path(
@@ -1708,11 +1709,10 @@ class PXRD:
                 )
             sim_files.extend((selected_mode, path) for path in mode_files)
 
-        suffix = "_dft" if dft else ""
         plot_files = [
             (
                 sim_file,
-                output_root / selected_mode / f"{sim_file.stem}{suffix}.pdf",
+                output_root / selected_mode / f"{sim_file.stem}.pdf",
             )
             for selected_mode, sim_file in sim_files
         ]
@@ -1724,7 +1724,6 @@ class PXRD:
                     source=source,
                     mode=selected_mode,
                     structure_filename=f"{sim_file.stem}.cif",
-                    dft=dft,
                 )
                 if values is not None:
                     stacking_by_file[sim_file] = values
@@ -1824,16 +1823,13 @@ class PXRD:
         source: str,
         mode: str,
         structure_filename: str,
-        dft: bool,
     ) -> tuple[float, float] | None:
         """Return analyzed ILD/ILS values for one plotted structure, if present."""
         _, analysis_root_template = self._resolve_source(source)
         analysis_root = Path(
             f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}"
         )
-        csv_path = analysis_root / (
-            "final_structures_dft.csv" if dft else "final_structures.csv"
-        )
+        csv_path = analysis_root / "final_structures.csv"
         if not csv_path.is_file():
             return None
         try:
@@ -1863,7 +1859,6 @@ class PXRD:
         self,
         cof_name: str,
         mode: str = "both",
-        dft: bool = False,
         exp_xy_file: str | Path | None = None,
         simulated_xy_folder: str | Path | None = None,
         output_folder: str | Path | None = None,
@@ -1890,12 +1885,10 @@ class PXRD:
         Args:
             cof_name: COF name used for default path construction.
             mode: Stacking mode selector. Defaults to ``"both"``.
-            dft: If ``True``, use DFT-specific simulated PXRD folders. Defaults to
-                ``False``.
             exp_xy_file: Optional experimental ``.xy`` file. If omitted, exactly one
                 ``.xy`` file must exist in ``experimental_pxrd/``.
             simulated_xy_folder: Optional simulated XY folder override.
-            output_folder: Optional output root; each mode writes to its own subfolder. DFT plots append _dft and region comparisons append _regionN.
+            output_folder: Optional output root; each mode writes to its own subfolder. Region comparisons append _regionN.
             xlim: Plotted 2-theta interval, or ``"region[N]"`` to display a previously
                 extracted peak region with 5% padding. Defaults to ``(1.5, 30.0)``.
             source: PXRD source: ``"opt"`` or ``"postopt"``. Defaults to ``"opt"``.
@@ -1921,10 +1914,9 @@ class PXRD:
         if self._peak_data_by_structure and self._peak_workflow != (
             Path(cof_name).resolve(),
             source,
-            dft,
         ):
             raise ValueError(
-                "Stored peak-region data belongs to a different COF, source or DFT setting. Run extract_peak_regions() for this workflow."
+                "Stored peak-region data belongs to a different COF or structure source. Run extract_peak_regions() for this workflow."
             )
 
         region_selector: int | None = None
@@ -1947,8 +1939,7 @@ class PXRD:
         sim_files: list[Path] = []
         if simulated_xy_folder is None:
             sim_root = Path(
-                f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}/"
-                f"{'pxrd_xy_dft' if dft else 'pxrd_xy'}"
+                f"{cof_name}/{analysis_root_template.format(cof_name=cof_name)}/pxrd_xy"
             )
             if mode_lower == "both":
                 sim_dirs = [sim_root / "serr", sim_root / "incl"]
@@ -1988,9 +1979,9 @@ class PXRD:
             / analysis_root_template.format(cof_name=cof_name)
             / "pxrd_plots"
         )
-        suffix = "_dft" if dft else ""
-        if region_selector is not None:
-            suffix += f"_region{region_selector}"
+        suffix = (
+            f"_region{region_selector}" if region_selector is not None else ""
+        )
         plot_files = []
         region_data = {}
         mode_by_file = {}
@@ -2018,7 +2009,6 @@ class PXRD:
                     source=source,
                     mode=mode_by_file[sim_file],
                     structure_filename=f"{sim_file.stem}.cif",
-                    dft=dft,
                 )
                 if values is not None:
                     stacking_by_file[sim_file] = values
