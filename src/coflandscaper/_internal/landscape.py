@@ -22,21 +22,17 @@ import numpy as np
 import pandas as pd
 
 from .ild_ils_utils import get_mode_folders
+from .utilities import _validate_energy_csv
 
 
 def _read_energy_grid(csv_path: Path) -> pd.DataFrame:
     """Read absolute energies on sorted nominal (ILD, ILS) axes, retaining holes."""
-    try:
-        rows = pd.read_csv(csv_path, float_precision="round_trip")
-    except pd.errors.EmptyDataError as exc:
-        raise ValueError(f"No valid energies in {csv_path}.") from exc
-
-    fields = ["z", "L", "energy_eV"]
-    if not set(fields).issubset(rows.columns):
-        raise ValueError(f"Expected z, L and energy_eV columns in {csv_path}.")
+    _validate_energy_csv(csv_path, "z", "L")
+    rows = pd.read_csv(csv_path, float_precision="round_trip")
+    fields = ["z", "L", "energy_eV_per_atom"]
     values = rows[fields].apply(pd.to_numeric, errors="coerce").astype(float)
     finite_coords = np.isfinite(values[["z", "L"]]).all(axis=1)
-    valid = finite_coords & np.isfinite(values["energy_eV"])
+    valid = finite_coords & np.isfinite(values["energy_eV_per_atom"])
     if not valid.all():
         report_fields = (
             ["structure", *fields] if "structure" in rows else fields
@@ -72,7 +68,7 @@ def _read_energy_grid(csv_path: Path) -> pd.DataFrame:
         )
 
     # Use a strict reshape: aggregating repeated measurements is unsafe here.
-    grid = samples.pivot(index="z", columns="L", values="energy_eV")  # noqa: PD010
+    grid = samples.pivot(index="z", columns="L", values="energy_eV_per_atom")  # noqa: PD010
     return grid.reindex(
         index=np.sort(coordinates["z"].unique()),
         columns=np.sort(coordinates["L"].unique()),
@@ -164,7 +160,7 @@ class Landscape:
                 Defaults to `None` (uses `{cof_name}/3_{cof_name}_landscape`).
             colorscheme: Any valid Matplotlib colormap name.
                 Defaults to `"viridis"`.
-            rel_energy_max: Optional positive upper display limit (eV). Higher
+            rel_energy_max: Optional positive upper display limit (eV/atom). Higher
                 energies saturate the colour scale. Defaults to `None`.
             show_minima_markers: If `True`, mark the global minimum with a red
                 star and (for `minima_mode="local"`) additional local minima
@@ -278,7 +274,7 @@ class Landscape:
 
         vmin = float(np.nanmin(e_points))
         vmax_data = float(np.nanmax(e_points))
-        if np.isclose(vmin, vmax_data):
+        if vmin == vmax_data:
             vmax_data = vmin + 1e-9
         if vmax is not None:
             vmax_data = min(vmax_data, vmax)
@@ -347,7 +343,7 @@ class Landscape:
             linewidths=0.65,
             alpha=0.45,
         )
-        ax.clabel(cs, inline=True, fmt="%.1f", fontsize=10)
+        ax.clabel(cs, inline=True, fmt="%.5g", fontsize=10)
 
         if show_minima_markers:
             ax.scatter(
@@ -380,9 +376,9 @@ class Landscape:
 
         _style_axes(ax)
         cbar = fig.colorbar(cf, ax=ax, pad=0.02)
-        cbar.set_label("Relative energy [eV]", fontsize=12)
+        cbar.set_label("Relative energy [eV/atom]", fontsize=12)
         cbar.ax.yaxis.set_major_formatter(
-            mpl.ticker.FormatStrFormatter("%.1f")
+            mpl.ticker.FormatStrFormatter("%.5g")
         )
 
         fig.savefig(figure_path, dpi=200)
@@ -429,7 +425,7 @@ class Landscape:
             dft: If ``True``, read DFT single-point CSV files with the ``_dft`` suffix.
                 Defaults to ``False``.
             colorscheme: Matplotlib colormap used for the PES. Defaults to ``"viridis"``.
-            rel_energy_max: Optional positive upper colour limit (eV). Interpolation
+            rel_energy_max: Optional positive upper colour limit (eV/atom). Interpolation
                 and minimum detection use uncapped energies. Defaults to ``None``.
             show_minima_markers: Whether to mark detected minima on the PES. Defaults to
                 ``True``.
@@ -591,7 +587,7 @@ class SelectCofs:
         """Select the global minimum `(z, L)` pair from one energy CSV.
 
         Args:
-            csv_path: CSV path with `z`, `L`, and `energy_eV` columns.
+            csv_path: CSV path with `z`, `L`, and `energy_eV_per_atom` columns.
 
         Returns:
             One-element list containing the global-minimum pair.
@@ -610,7 +606,7 @@ class SelectCofs:
         """Select local-minimum `(z, L)` pairs from one energy CSV.
 
         Args:
-            csv_path: CSV path with `z`, `L`, and `energy_eV` columns.
+            csv_path: CSV path with `z`, `L`, and `energy_eV_per_atom` columns.
 
         Returns:
             Deduplicated local-minimum selection list.

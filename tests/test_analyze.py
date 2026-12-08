@@ -6,6 +6,15 @@ import pytest
 from coflandscaper import AnalyzeStacking, VisualizeCOF
 
 
+def _energy(value, relative):
+    return {
+        "n_atoms": 1,
+        "energy_eV": value,
+        "energy_eV_per_atom": value,
+        "energy_rel_eV_per_atom": relative,
+    }
+
+
 def test_resolve_modes() -> None:
     """This test ensures mode parsing stays stable for valid CLI/API inputs."""
     analyzer = AnalyzeStacking()
@@ -23,14 +32,14 @@ def test_resolve_modes() -> None:
 def test_load_energy_map_skips_malformed_rows(tmp_path: Path) -> None:
     """This test ensures CSV parsing keeps only valid rows used by downstream analysis."""
     analyzer = AnalyzeStacking()
-    csv_path = tmp_path / "cof-a_opt_energies_per_layer.csv"
+    csv_path = tmp_path / "cof-a_opt_energies.csv"
     csv_path.write_text(
-        "structure,stacking_mode,energy_eV_per_layer,energy_rel_eV_per_layer\n"
-        "good_serr,serr,-10.0,0.0\n"
-        "good_incl,incl,-9.9,0.1\n"
-        "bad_mode,other,-9.0,0.2\n"
-        "missing_structure,,-8.0,0.3\n"
-        "bad_float,serr,NaN,nope\n"
+        "structure,stacking_mode,n_atoms,energy_eV,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+        "good_serr,serr,1,-10.0,-10.0,0.0\n"
+        "good_incl,incl,1,-9.9,-9.9,0.1\n"
+        "bad_mode,other,1,-9.0,-9.0,0.2\n"
+        "missing_structure,,1,-8.0,-8.0,0.3\n"
+        "bad_float,serr,1,NaN,NaN,nope\n"
     )
 
     result = analyzer._load_energy_map(
@@ -38,8 +47,8 @@ def test_load_energy_map_skips_malformed_rows(tmp_path: Path) -> None:
     )
 
     assert result == {
-        ("serr", "good_serr"): (-10.0, 0.0),
-        ("incl", "good_incl"): (-9.9, 0.1),
+        ("serr", "good_serr"): _energy(-10.0, 0.0),
+        ("incl", "good_incl"): _energy(-9.9, 0.1),
     }
 
 
@@ -63,8 +72,8 @@ def test_run_writes_expected_csv_schema_for_both_modes(
 
     def fake_energy_map(**_kwargs):
         return {
-            ("serr", "mock-a"): (-10.0, 0.0),
-            ("incl", "mock-a"): (-9.0, 1.0),
+            ("serr", "mock-a"): _energy(-10.0, 0.0),
+            ("incl", "mock-a"): _energy(-9.0, 1.0),
         }
 
     monkeypatch.setattr(analyzer, "_collect_cifs", fake_collect)
@@ -81,11 +90,11 @@ def test_run_writes_expected_csv_schema_for_both_modes(
 
     assert capsys.readouterr().out == (
         "Serrated:\n"
-        " ILD (Å)  ILS (Å)  Erel (eV)\n"
-        "   1.23     0.00        0.0\n"
+        " ILD (Å)  ILS (Å)  Erel (eV/atom)\n"
+        "   1.23     0.00          0\n"
         "Inclined:\n"
-        " ILD (Å)  ILS (Å)  Erel (eV)\n"
-        "   3.46     4.57        1.0\n"
+        " ILD (Å)  ILS (Å)  Erel (eV/atom)\n"
+        "   3.46     4.57          1\n"
     )
 
     output_csv = out_dir / "final_structures.csv"
@@ -96,13 +105,15 @@ def test_run_writes_expected_csv_schema_for_both_modes(
         rows = list(reader)
 
     assert reader.fieldnames is not None
-    assert reader.fieldnames[:6] == [
+    assert reader.fieldnames[:8] == [
         "Stacking",
         "filename",
         "ILD",
         "ILS",
-        "energy_eV_per_layer",
-        "energy_rel_eV_per_layer",
+        "n_atoms",
+        "energy_eV",
+        "energy_eV_per_atom",
+        "energy_rel_eV_per_atom",
     ]
     assert list(result.columns) == ["Stacking", "filename", "ILD", "ILS"]
     assert list(result.itertuples(index=False, name=None)) == [
@@ -111,8 +122,8 @@ def test_run_writes_expected_csv_schema_for_both_modes(
     ]
     assert {
         row["Stacking"]: (
-            row["energy_eV_per_layer"],
-            row["energy_rel_eV_per_layer"],
+            row["energy_eV_per_atom"],
+            row["energy_rel_eV_per_atom"],
         )
         for row in rows
     } == {"serr": ("-10.0", "0.0"), "incl": ("-9.0", "1.0")}
@@ -176,15 +187,22 @@ def test_run_merges_with_existing_final_structures_csv(
 
     monkeypatch.setattr(analyzer, "_collect_cifs", fake_collect)
     monkeypatch.setattr(analyzer, "_compute_metrics", fake_metrics)
-    monkeypatch.setattr(analyzer, "_load_energy_map", lambda **_kwargs: {})
+    monkeypatch.setattr(
+        analyzer,
+        "_load_energy_map",
+        lambda **_kwargs: {
+            ("incl", "incl_keep"): _energy(-9, 3),
+            ("serr", "serr_new"): _energy(-12, 0),
+        },
+    )
 
     out_dir = tmp_path / "analysis"
     out_dir.mkdir(parents=True)
     output_csv = out_dir / "final_structures.csv"
     output_csv.write_text(
-        "Stacking,filename,ILD,ILS,energy_eV_per_layer,energy_rel_eV_per_layer,layers\n"
-        "serr,serr_old.cif,1.0,2.0,-10.0,0.0,2\n"
-        "incl,incl_keep.cif,5.0,6.0,-9.0,1.0,1\n",
+        "Stacking,filename,ILD,ILS,n_atoms,energy_eV,energy_eV_per_atom,energy_rel_eV_per_atom,layers\n"
+        "serr,serr_old.cif,1.0,2.0,1,-10.0,-10.0,0.0,2\n"
+        "incl,incl_keep.cif,5.0,6.0,1,-9.0,-9.0,1.0,1\n",
         encoding="utf-8",
     )
 
@@ -206,6 +224,14 @@ def test_run_merges_with_existing_final_structures_csv(
     assert ("serr", "serr_new.cif") in by_key
     assert ("serr", "serr_old.cif") not in by_key
     assert by_key[("incl", "incl_keep.cif")]["ILD"] == "5.0"
+    assert (
+        float(by_key[("incl", "incl_keep.cif")]["energy_rel_eV_per_atom"]) == 3
+    )
+    legacy = b"Stacking,filename,ILD,ILS,energy_eV_per_layer,layers\nincl,a.cif,3,1,-9,1\n"
+    output_csv.write_bytes(legacy)
+    with pytest.raises(ValueError, match="Incompatible energy"):
+        analyzer.analyze("cof-a", mode="both", output_base=out_dir)
+    assert output_csv.read_bytes() == legacy
 
 
 @pytest.mark.unit

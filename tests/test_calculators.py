@@ -204,20 +204,24 @@ def test_geometry_opt_energy_csv_replaces_only_processed_mode(
             {
                 "structure": "cof-1_old_serr",
                 "stacking_mode": "serr",
-                "energy_eV_per_layer": -10.0,
-                "energy_rel_eV_per_layer": 0.0,
+                "n_atoms": 2,
+                "energy_eV": -20.0,
+                "energy_eV_per_atom": -10.0,
+                "energy_rel_eV_per_atom": 0.0,
                 "stopped_due_to_max_steps": False,
             },
             {
                 "structure": "cof-1_old_incl",
                 "stacking_mode": "incl",
-                "energy_eV_per_layer": -9.0,
-                "energy_rel_eV_per_layer": 1.0,
+                "n_atoms": 2,
+                "energy_eV": -18.0,
+                "energy_eV_per_atom": -9.0,
+                "energy_rel_eV_per_atom": 1.0,
                 "stopped_due_to_max_steps": False,
             },
         ]
     )
-    csv_path = output_base / "cof-1_opt_energies_per_layer.csv"
+    csv_path = output_base / "cof-1_opt_energies.csv"
     existing.to_csv(csv_path, index=False)
 
     monkeypatch.setattr(Atoms, "get_potential_energy", lambda _self: -20.0)
@@ -255,8 +259,10 @@ def test_geometry_opt_energy_csv_replaces_only_processed_mode(
         & (written["structure"] == "cof-1_a_incl")
     ].iloc[0]
 
-    assert float(serr_row["energy_eV_per_layer"]) == -10.0
-    assert float(incl_row["energy_eV_per_layer"]) == -10.0
+    assert written.n_atoms.tolist() == [2, 2]
+    assert written.energy_eV.tolist() == [-20.0, -20.0]
+    assert float(serr_row["energy_eV_per_atom"]) == -10.0
+    assert float(incl_row["energy_eV_per_atom"]) == -10.0
     assert bool(incl_row["stopped_due_to_max_steps"])
     assert not bool(serr_row["stopped_due_to_max_steps"])
 
@@ -265,9 +271,9 @@ def test_geometry_opt_energy_csv_replaces_only_processed_mode(
         "cof-1", {"incl": incl_folder}, output_base
     )
     partial = pd.read_csv(csv_path).set_index("stacking_mode")
-    assert partial.loc["incl", "energy_eV_per_layer"] == -8.0
-    assert partial.loc["incl", "energy_rel_eV_per_layer"] == 2.0
-    assert partial.loc["serr", "energy_eV_per_layer"] == -10.0
+    assert partial.loc["incl", "energy_eV_per_atom"] == -8.0
+    assert partial.loc["incl", "energy_rel_eV_per_atom"] == 2.0
+    assert partial.loc["serr", "energy_eV_per_atom"] == -10.0
     before = csv_path.read_bytes()
     write(incl_folder / "cof-1_a_incl.cif", atoms)
     with pytest.raises(ValueError, match="identity"):
@@ -879,21 +885,29 @@ def test_factory_and_instance_reused_for_both_modes(
     for mode in ("serr", "incl"):
         folder = Path("cu/2_cu_matrix") / mode
         folder.mkdir(parents=True)
-        write(folder / "cu_z30_L000.cif", atoms)
+        write(
+            folder / "cu_z30_L000.cif",
+            atoms.repeat((1, 1, 2)) if mode == "serr" else atoms,
+        )
     sp = SinglePoint(calculator=factory, calculator_kwargs={"custom": marker})
     sp.run("cu", mode="both")
     assert calls == [{"custom": marker}]
     energy = sp.energy(atoms)
     for csv in ("serr", "incl"):
         data = pd.read_csv(f"cu/3_cu_landscape/cu_sp_energies_{csv}.csv")
-        assert data.energy_eV.iloc[0] == pytest.approx(energy)
-        assert data.energy_rel_eV.iloc[0] == 0
+        count = 2 if csv == "serr" else 1
+        assert data.n_atoms.iloc[0] == count
+        assert data.energy_eV.iloc[0] == pytest.approx(energy * count)
+        assert data.energy_eV_per_atom.iloc[0] == pytest.approx(energy)
+        assert data.energy_rel_eV_per_atom.iloc[0] == 0
         assert list(data.columns) == [
             "structure",
             "z",
             "L",
+            "n_atoms",
             "energy_eV",
-            "energy_rel_eV",
+            "energy_eV_per_atom",
+            "energy_rel_eV_per_atom",
         ]
     assert not hasattr(GeometryOpt(calculator=backend), "single_point")
     with pytest.raises(ValueError, match="existing calculator"):
@@ -1068,6 +1082,9 @@ def test_periodic_stage4_cell(
     output = tmp_path / "opt"
     opt = GeometryOpt(calculator=EMT())
     monkeypatch.setattr(calc_mod.LBFGS, "run", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        Atoms, "get_potential_energy", lambda atoms: -3.0 * len(atoms)
+    )
     kwargs = (
         {"opt_layers_inclined": target}
         if mode == "incl"
@@ -1078,9 +1095,12 @@ def test_periodic_stage4_cell(
         mode,
         str(output),
         str(folder.parent),
-        save_opt_energies_csv=False,
         **kwargs,
     )
+    row = pd.read_csv(output / "x_opt_energies.csv").iloc[0]
+    assert row.n_atoms == 2 * target
+    assert row.energy_eV == -6 * target
+    assert row.energy_eV_per_atom == -3
     result = output / mode / source.name
     final = read_sites(result, required=True)
     idx = site_map(final.arrays[SITE_ID], final.get_chemical_symbols())
@@ -1122,3 +1142,36 @@ def test_periodic_stage4_cell(
         opt.optimize_cof(
             str(source), str(tmp_path / "unknown.cif"), target_layers=target
         )
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "x_opt_energies_per_layer.csv",
+        "x_opt_energies.csv",
+        "x_sp_energies_incl.csv",
+    ],
+)
+def test_reject_historical_energy_tables(tmp_path, filename) -> None:
+    source = tmp_path / "incl"
+    source.mkdir()
+    write(
+        source / "x_z30_L000_incl.cif", Atoms("Cu", cell=[4, 4, 4], pbc=True)
+    )
+    path = tmp_path / filename
+    original = b"structure,z,L,energy_eV,energy_rel_eV\nx,3,0,-1,0\n"
+    path.write_bytes(original)
+    if "_sp_" in filename:
+        with pytest.raises(ValueError, match="Incompatible energy"):
+            SinglePoint(calculator=EMT()).run(
+                "x", "incl", str(source), str(tmp_path)
+            )
+    else:
+        with pytest.raises(
+            ValueError, match=r"Historical|Incompatible energy"
+        ):
+            GeometryOpt(calculator=EMT()).run(
+                "x", "incl", str(tmp_path), str(tmp_path)
+            )
+    assert path.read_bytes() == original
+    assert list(tmp_path.glob("*.csv")) == [path]

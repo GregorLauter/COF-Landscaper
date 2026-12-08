@@ -2,11 +2,71 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import sys
 from numbers import Integral
 from pathlib import Path
 from typing import TypedDict
+
+import pandas as pd
+
+_ENERGY_FIELDS = (
+    "n_atoms",
+    "energy_eV",
+    "energy_eV_per_atom",
+    "energy_rel_eV_per_atom",
+)
+
+
+def _validate_energy_csv(path: Path, *keys: str) -> None:
+    """Refuse old or mixed energy conventions before consuming or replacing a table."""
+    if not path.exists():
+        return
+    with path.open(newline="") as handle:
+        columns = next(csv.reader(handle), [])
+    if not columns:
+        raise ValueError(
+            f"No valid energies in {path}. Expected a per-atom energy CSV."
+        )
+    legacy = {
+        "energy_rel_eV",
+        "energy_eV_per_layer",
+        "energy_rel_eV_per_layer",
+    }
+    if (
+        legacy.intersection(columns)
+        or len(columns) != len(set(columns))
+        or not {*keys, *_ENERGY_FIELDS}.issubset(columns)
+    ):
+        raise ValueError(
+            f"Incompatible energy schema in {path}. Expected {', '.join((*keys, *_ENERGY_FIELDS))} in eV/atom format. Use a fresh calculation directory."
+        )
+
+
+def _opt_energy_path(folder: Path, name: str, *, dft: bool = False) -> Path:
+    """Resolve the route-specific energy CSV and protect historical per-layer results."""
+    suffix = "_dft" if dft else ""
+    old = folder / f"{name}_opt_energies_per_layer{suffix}.csv"
+    if old.exists():
+        raise ValueError(
+            f"Historical per-layer energy file {old}. Use a fresh calculation directory for per-atom results."
+        )
+    path = folder / f"{name}_opt_energies{suffix}.csv"
+    _validate_energy_csv(path, "structure", "stacking_mode")
+    return path
+
+
+def _normalize_energies(table: pd.DataFrame) -> None:
+    """Normalise one complete reference group using its actual cell atom counts."""
+    counts = pd.to_numeric(table["n_atoms"], errors="raise")
+    if counts.isna().any() or (counts <= 0).any() or (counts % 1 != 0).any():
+        raise ValueError(
+            "Expected positive integer n_atoms for each calculated cell."
+        )
+    table["energy_eV_per_atom"] = table["energy_eV"] / counts
+    energies = table["energy_eV_per_atom"]
+    table["energy_rel_eV_per_atom"] = energies - energies.min()
 
 
 def _in_notebook() -> bool:

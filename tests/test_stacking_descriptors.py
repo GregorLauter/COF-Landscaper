@@ -258,12 +258,13 @@ def test_multilayer_analysis_view_and_pxrd(tmp_path, monkeypatch) -> None:
     cif = folder / "sample.cif"
     a = bilayer((1, 0), (-1, 0))
     write_sites(cif, a)
-    (base / "demo_opt_energies_per_layer.csv").write_text(
-        "structure,stacking_mode,energy_eV_per_layer,energy_rel_eV_per_layer\nsample,incl,-2,0\n"
-    )
+    table = base / "demo_opt_energies.csv"
+    header = "structure,stacking_mode,n_atoms,energy_eV,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+    table.write_text(header + "sample,incl,8,-16,-2,0\n")
     analyze = cl.AnalyzeStacking().analyze
     assert analyze("demo", "incl").ILD.tolist() == ["3.50"]
     write_sites(cif, prepare_opt_layers(a, 4))
+    table.write_text(header + "sample,incl,16,-32,-2,0\n")
     with pytest.warns(UserWarning, match="sample.cif: 4 layers"):
         result = analyze("demo", "incl", print_values=True)
     assert result.ILD.tolist() == result.ILS.tolist() == [""]
@@ -274,7 +275,8 @@ def test_multilayer_analysis_view_and_pxrd(tmp_path, monkeypatch) -> None:
         "sample.cif",
         "4",
     )
-    assert float(row["energy_eV_per_layer"]) == -2.0
+    assert int(row["n_atoms"]) == 16
+    assert float(row["energy_eV_per_atom"]) == -2.0
     assert all(
         not row[k]
         for k in ("ILD", "ILS", "interface_ILD", "internal_xy", "stored_xy")

@@ -33,7 +33,12 @@ from .site_identity import (
     site_map,
     write_sites,
 )
-from .utilities import optimization_layer_counts
+from .utilities import (
+    _normalize_energies,
+    _opt_energy_path,
+    _validate_energy_csv,
+    optimization_layer_counts,
+)
 
 HARTREE_TO_EV = 27.211386245988
 
@@ -349,6 +354,13 @@ def _check_job_echo(lines: list[str], title: str) -> None:
         raise ValueError(
             "CRYSTAL output does not match the original indexed input."
         )
+
+
+def _job_atom_count(out_path: Path, text: str) -> int:
+    """Count the submitted P1 sites only after matching the job and its output."""
+    source, parents, layers = _identified_job(out_path.with_suffix(".d12"))
+    _check_job_echo(text.splitlines(), source[0])
+    return parents * layers
 
 
 def _extract_identified_geometry(lines: list[str], job: Path) -> Atoms:
@@ -746,6 +758,7 @@ END"""
             / f"{cof_name}_sp_energies_{mode_tag}{output_filename_suffix}.csv"
         )
 
+        _validate_energy_csv(energies_csv_path, "structure", "z", "L")
         rows = []
         failed = []
         for out_path in out_files:
@@ -754,27 +767,26 @@ END"""
                 energy_au = self._extract_energy_au(text)
                 if energy_au is None:
                     raise ValueError("Energy not found in output")
-                energy_ev = energy_au * HARTREE_TO_EV
-                z, L = parse_z_L_from_stem(out_path.stem)
-                rows.append(
-                    {
-                        "structure": out_path.stem,
-                        "z": z,
-                        "L": L,
-                        "energy_eV": energy_ev,
-                    }
-                )
             except Exception as exc:
                 failed.append((str(out_path), repr(exc)))
+                continue
+            z, L = parse_z_L_from_stem(out_path.stem)
+            rows.append(
+                {
+                    "structure": out_path.stem,
+                    "z": z,
+                    "L": L,
+                    "n_atoms": _job_atom_count(out_path, text),
+                    "energy_eV": energy_au * HARTREE_TO_EV,
+                }
+            )
 
         if not rows:
             raise RuntimeError(
                 f"No successful CRYSTAL energies in {input_path}; first failure: {failed[0]}"
             )
         df = pd.DataFrame(rows).sort_values("structure").reset_index(drop=True)
-        if not df.empty:
-            min_e = float(df["energy_eV"].min())
-            df["energy_rel_eV"] = df["energy_eV"] - min_e
+        _normalize_energies(df)
         if failed and energies_csv_path.exists():
             raise RuntimeError(
                 f"Incomplete CRYSTAL results; keeping existing {energies_csv_path}. First failure: {failed[0]}"
@@ -840,7 +852,7 @@ class CrystalOpt(Crystal):
     converged optimized energies, and reconstructs optimized CIF structures from
     completed CRYSTAL outputs.
 
-    Optimisation energies are divided by the verified layer count in the
+    Optimisation energies are normalised by the verified atom count in the
     matching submitted CLSTACK1 geometry.
 
     Returns:
@@ -995,7 +1007,7 @@ END"""
         """Extract optimized CRYSTAL energies from one output folder.
 
         Converged total energies are converted from Hartree to electronvolts and
-        reported per layer using the verified count in each matching CLSTACK1 job.
+        reported per atom using the verified count in each matching CLSTACK1 job.
 
         Args:
             input_folder: Folder containing CRYSTAL optimization output files.
@@ -1003,7 +1015,7 @@ END"""
                 CSV. Defaults to ``{cof_name}/4_{cof_name}_optimization``.
 
         Returns:
-            Path to ``{cof_name}_opt_energies_per_layer_dft.csv``.
+            Path to ``{cof_name}_opt_energies_dft.csv``.
 
         Raises:
             FileNotFoundError: If no valid CRYSTAL output files are found.
@@ -1036,9 +1048,7 @@ END"""
         )
         csv_dir.mkdir(parents=True, exist_ok=True)
 
-        energies_csv_path = (
-            csv_dir / f"{cof_name}_opt_energies_per_layer_dft.csv"
-        )
+        energies_csv_path = _opt_energy_path(csv_dir, cof_name, dft=True)
 
         rows: list[dict[str, str | float]] = []
         failed = []
@@ -1073,13 +1083,12 @@ END"""
     def _energy_row(
         out_path: Path, text: str, energy_au: float, mode: str
     ) -> dict[str, str | float]:
-        """Normalise the converged total using the matching, authenticated input."""
-        source, _, layers = _identified_job(out_path.with_suffix(".d12"))
-        _check_job_echo(text.splitlines(), source[0])
+        """Retain the total and verified atom count for the combined reference."""
         return {
             "structure": out_path.stem,
             "stacking_mode": mode,
-            "energy_eV_per_layer": energy_au * HARTREE_TO_EV / layers,
+            "n_atoms": _job_atom_count(out_path, text),
+            "energy_eV": energy_au * HARTREE_TO_EV,
         }
 
     def _collect_out_files(self, input_paths: list[Path]) -> list[Path]:
@@ -1113,7 +1122,7 @@ END"""
         """Extract CRYSTAL optimization energies for selected stacking mode(s).
 
         The method reads completed ``dft_serr`` and/or ``dft_incl`` calculations,
-        combines their per-layer energies into one CSV, and preserves rows belonging to
+        combines their per-atom energies into one CSV, and preserves rows belonging to
         an unprocessed stacking mode when only one mode is rerun.
 
         Args:
@@ -1126,7 +1135,7 @@ END"""
 
         Returns:
             One-element list containing the path to
-            ``{cof_name}_opt_energies_per_layer_dft.csv``.
+            ``{cof_name}_opt_energies_dft.csv``.
 
         Raises:
             FileNotFoundError: If no valid CRYSTAL output files are found.
@@ -1155,9 +1164,7 @@ END"""
             output_base_folder or f"{cof_name}/4_{cof_name}_optimization"
         )
         csv_dir.mkdir(parents=True, exist_ok=True)
-        energies_csv_path = (
-            csv_dir / f"{cof_name}_opt_energies_per_layer_dft.csv"
-        )
+        energies_csv_path = _opt_energy_path(csv_dir, cof_name, dft=True)
 
         rows: list[dict[str, str | float]] = []
         failed = []
@@ -1202,13 +1209,12 @@ END"""
                 raise RuntimeError(
                     f"Incomplete CRYSTAL results; keeping existing {path}. First failure: {failed[0]}"
                 )
-            previous = pd.read_csv(path)
+            previous = pd.read_csv(path, float_precision="round_trip")
             preserved = previous[~previous["stacking_mode"].isin(modes)]
             if not preserved.empty:
                 new = pd.concat([new, preserved], ignore_index=True)
         new = new.sort_values(["stacking_mode", "structure"])
-        energies = new["energy_eV_per_layer"]
-        new["energy_rel_eV_per_layer"] = energies - energies.min()
+        _normalize_energies(new)
         new.to_csv(path, index=False)
 
     def extract_structures(

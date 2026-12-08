@@ -25,7 +25,13 @@ def test_landscape_display_keeps_standard_outputs(
     for mode in modes:
         (base / mode).mkdir(parents=True)
         (base / f"cof-1_sp_energies_{mode}.csv").write_text(
-            "z,L,energy_eV\n3,0,1\n4,0,2\n4,1,3\n", encoding="utf-8"
+            (
+                "z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+                "3,0,1,1,1,0.0\n"
+                "4,0,2,1,2,1.0\n"
+                "4,1,3,1,3,2.0\n"
+            ),
+            encoding="utf-8",
         )
 
     display = Mock(side_effect=plt.close)
@@ -55,11 +61,15 @@ def test_landscape_run_uses_dft_csv_when_enabled(
     (base / "serr").mkdir(parents=True)
     (base / "incl").mkdir(parents=True)
     (base / "cof-1_sp_energies_serr_dft.csv").write_text(
-        "structure,z,L,energy_eV\n",
+        (
+            "structure,z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+        ),
         encoding="utf-8",
     )
     (base / "cof-1_sp_energies_incl_dft.csv").write_text(
-        "structure,z,L,energy_eV\n",
+        (
+            "structure,z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+        ),
         encoding="utf-8",
     )
 
@@ -127,13 +137,18 @@ def test_landscape_level_of_theory(
     method_label: str | None,
     expected: list[str],
 ) -> None:
-    """The title block uses DFT or an explicit ASE label, even for older CSVs."""
+    """The title block uses DFT or an explicit ASE label, with extra calculator metadata."""
     monkeypatch.chdir(tmp_path)
     base = Path("cof/3_cof_landscape")
     (base / "incl").mkdir(parents=True)
     suffix = "_dft" if dft else ""
     (base / f"cof_sp_energies_incl{suffix}.csv").write_text(
-        "z,L,energy_eV,calculator\n3,0,1,old\n4,0,2,old\n4,1,3,old\n",
+        (
+            "z,L,energy_eV,calculator,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+            "3,0,1,old,1,1,0.0\n"
+            "4,0,2,old,1,2,1.0\n"
+            "4,1,3,old,1,3,2.0\n"
+        ),
         encoding="utf-8",
     )
     labels: list[str] = []
@@ -204,9 +219,12 @@ def test_minimum_markers_and_copied_candidates(
         for slip, energy in zip([0, 1, 2, 3, 3.2], row, strict=True)
     ]
     csv = tmp_path / "cof_sp_energies_incl.csv"
-    pd.DataFrame(rows, columns=["z", "L", "energy_eV"]).to_csv(
-        csv, index=False
-    )
+    frame = pd.DataFrame(rows, columns=["z", "L", "energy_eV"])
+    frame.assign(
+        n_atoms=1,
+        energy_eV_per_atom=frame.energy_eV,
+        energy_rel_eV_per_atom=frame.energy_eV - frame.energy_eV.min(),
+    ).to_csv(csv, index=False)
     original = csv.read_bytes()
     markers = {
         "Global Minimum": {(3.3, 0.0)},
@@ -263,9 +281,12 @@ def _pixel(figure: Figure, x: float, y: float) -> np.ndarray:
 def test_outlier_triangle_contour_and_saturation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The plane on the three sampled vertices is E = 100 * ILS eV.
+    # The plane on the three sampled vertices is E = 100 * ILS eV/atom.
     (tmp_path / "cof_sp_energies_incl.csv").write_text(
-        "z,L,energy_eV\n3,0,0\n3,1,100\n4,0,0\n"
+        "z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+        "3,0,0,1,0,0.0\n"
+        "3,1,100,1,100,100.0\n"
+        "4,0,0,1,0,0.0\n"
     )
     for cap in (0.5, 0.65, 3.25):
         figure = _capture_landscape(
@@ -303,9 +324,12 @@ def test_missing_samples_leave_holes(
         for slip in range(7)
         if (z, slip) != (2, 2)
     ]
-    pd.DataFrame(rows, columns=["z", "L", "energy_eV"]).to_csv(
-        tmp_path / "cof_sp_energies_incl.csv", index=False
-    )
+    frame = pd.DataFrame(rows, columns=["z", "L", "energy_eV"])
+    frame.assign(
+        n_atoms=1,
+        energy_eV_per_atom=frame.energy_eV,
+        energy_rel_eV_per_atom=frame.energy_eV - frame.energy_eV.min(),
+    ).to_csv(tmp_path / "cof_sp_energies_incl.csv", index=False)
     with pytest.warns(UserWarning, match="Excluded non-finite"):
         fig = _capture_landscape(
             tmp_path,
@@ -325,11 +349,44 @@ def test_shallow_minimum_survives_rounding_in_relative_energies(
     # These distinct absolute energies coincide after subtracting the large reference.
     assert 3.15 + 1e16 == 3.2 + 1e16
     (tmp_path / "cof_sp_energies_incl.csv").write_text(
-        "z,L,energy_eV\n3,0,-1e16\n3,1,6\n3,2,4\n4,0,6\n4,1,6\n"
-        "4,2,3.2\n5,0,4\n5,1,3.2\n5,2,3.15\n"
+        "z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+        "3,0,-1e16,1,-1e16,0.0\n"
+        "3,1,6,1,6,1.0000000000000006e+16\n"
+        "3,2,4,1,4,1.0000000000000004e+16\n"
+        "4,0,6,1,6,1.0000000000000006e+16\n"
+        "4,1,6,1,6,1.0000000000000006e+16\n"
+        "4,2,3.2,1,3.2,1.0000000000000004e+16\n"
+        "5,0,4,1,4,1.0000000000000004e+16\n"
+        "5,1,3.2,1,3.2,1.0000000000000004e+16\n"
+        "5,2,3.15,1,3.15,1.0000000000000004e+16\n"
     )
     figure = _capture_landscape(tmp_path, monkeypatch, rel_energy_max=1.0)
     assert _marker_coordinates(figure) == {
         "Global Minimum": {(3, 0)},
         "Local Minima": {(5, 2)},
     }
+
+
+def test_per_atom_minima_and_small_energy_scale(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "cof_sp_energies_incl.csv"
+    path.write_text(
+        "structure,z,L,n_atoms,energy_eV,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+        "a,3,0,1,-1,-1,0\n"
+        "b,3,1,2,-1.999999996,-0.999999998,2e-9\n"
+        "c,4,0,1,-0.999999995,-0.999999995,5e-9\n"
+    )
+    figure = _capture_landscape(tmp_path, monkeypatch)
+    assert _marker_coordinates(figure) == {"Global Minimum": {(3, 0)}}
+    assert cl.SelectCofs()._local_minima_from_csv(path) == [(3, 0)]
+    assert cl.SelectCofs()._global_minima_from_csv(path) == [(3, 0)]
+    assert figure.axes[1].get_ylabel() == "Relative energy [eV/atom]"
+    assert figure.axes[0].collections[0].get_clim()[1] == pytest.approx(
+        5e-9, abs=1e-15
+    )
+    figure.canvas.draw()
+    labels = [tick.get_text() for tick in figure.axes[1].get_yticklabels()]
+    assert len(set(labels)) == len(labels) > 1
+    assert any("e-" in text.get_text() for text in figure.axes[0].texts)
+    path.write_text("z,L,energy_eV,energy_rel_eV\n3,0,-20,0\n")
+    with pytest.raises(ValueError, match="Incompatible energy"):
+        cl.SelectCofs()._global_minima_from_csv(path)

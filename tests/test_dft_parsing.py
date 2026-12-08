@@ -114,22 +114,52 @@ def test_crystal_sp_read_writes_sorted_csv_with_relative_energy(
     s1.mkdir(parents=True)
     s2.mkdir(parents=True)
 
+    from coflandscaper._internal.dft import HARTREE_TO_EV, _job_title
+
+    def submitted(folder: Path, height: int) -> str:
+        geometry = [
+            "CRYSTAL",
+            "0 0 0",
+            "1",
+            f"8 9 {height} 90 90 90",
+            "2",
+            "6 0 0 0",
+            "6 0 0 0.5",
+        ]
+        title = _job_title(1, 2, geometry)
+        (folder / f"{folder.name}.d12").write_text(
+            "\n".join([title, *geometry])
+        )
+        return title + "\n"
+
     s1_out = s1 / "cof-z10_L20.out"
     s2_out = s2 / "cof-z20_L10.out"
     tail = "\n TELAPSE  0:00:01\nfinal"
     s1_out.write_text(
-        "TOTAL ENERGY + DISP + GCP (AU) -100.0" + tail,
+        submitted(s1, 8) + "TOTAL ENERGY + DISP + GCP (AU) -100.0" + tail,
         encoding="utf-8",
     )
     s2_out.write_text(
-        "TOTAL ENERGY + DISP + GCP (AU) -101.0" + tail,
+        submitted(s2, 9) + "TOTAL ENERGY + DISP + GCP (AU) -101.0" + tail,
         encoding="utf-8",
     )
 
     monkeypatch.chdir(tmp_path)
     csv_path = cl.CrystalSP().read(str(in_dir))
     assert csv_path.name.endswith("_dft.csv")
+    other = in_dir.parent / "dft_incl" / "cof_z10_L20"
+    other.mkdir(parents=True)
+    (other / "cof_z10_L20.out").write_text(
+        submitted(other, 7) + "TOTAL ENERGY + DISP + GCP (AU) -60.0" + tail
+    )
+    serr, incl = cl.CrystalSP().read_output("cof-x", "both")
+    assert serr == csv_path
+    assert pd.read_csv(incl).energy_rel_eV_per_atom.tolist() == [0.0]
     previous = csv_path.read_bytes()
+    s1_out.write_text(s2_out.read_text())
+    with pytest.raises(ValueError, match="does not match"):
+        cl.CrystalSP().read_output("cof-x", "serr")
+    assert csv_path.read_bytes() == previous
     s1_out.write_text("incomplete")
     with pytest.raises(RuntimeError, match="keeping existing"):
         cl.CrystalSP().read(str(in_dir))
@@ -140,11 +170,22 @@ def test_crystal_sp_read_writes_sorted_csv_with_relative_energy(
         "structure",
         "z",
         "L",
+        "n_atoms",
         "energy_eV",
-        "energy_rel_eV",
+        "energy_eV_per_atom",
+        "energy_rel_eV_per_atom",
     ]
     assert list(df["structure"]) == ["cof-z10_L20", "cof-z20_L10"]
-    assert pytest.approx(float(df["energy_rel_eV"].min()), abs=1e-12) == 0.0
+    assert df.n_atoms.tolist() == [2, 2]
+    assert df.energy_eV.tolist() == pytest.approx(
+        [-100 * HARTREE_TO_EV, -101 * HARTREE_TO_EV]
+    )
+    assert df.energy_eV_per_atom.tolist() == pytest.approx(
+        [-50 * HARTREE_TO_EV, -50.5 * HARTREE_TO_EV]
+    )
+    assert df.energy_rel_eV_per_atom.tolist() == pytest.approx(
+        [HARTREE_TO_EV / 2, 0]
+    )
 
 
 def test_find_last_occurrence_returns_latest_match_index() -> None:
@@ -264,20 +305,27 @@ def test_dft_optimization_routes_nested_jobs_by_mode(
         folder = Path("c/3_c_landscape/selection") / mode
         folder.mkdir(parents=True)
         atoms = Atoms(
-            "C" * layers,
+            "CN" * layers,
             cell=[8, 9, layers * 4],
             pbc=True,
-            positions=[[i, 0, 4 * i] for i in range(layers)],
+            positions=[[i, j, 4 * i] for i in range(layers) for j in range(2)],
         )
         atoms.new_array(
-            SITE_ID, np.array([f"CCL0L{i}P1N{layers}" for i in range(layers)])
+            SITE_ID,
+            np.array(
+                [
+                    f"{symbol}CL{j}L{i}P2N{layers}"
+                    for i in range(layers)
+                    for j, symbol in enumerate("CN")
+                ]
+            ),
         )
         write_sites(folder / "same.cif", atoms)
     reader.generate_input("c", "both", opt_layers_serrated=4)
     for mode, layers in (("incl", 2), ("serr", 4)):
         job = base / f"dft_{mode}" / "same"
         title = (job / "same.d12").read_text().splitlines()[0]
-        assert title.startswith(f"CLSTACK1 1 {layers} ")
+        assert title.startswith(f"CLSTACK1 2 {layers} ")
         (job / "same.out").write_text(
             title
             + "\nTOTAL ENERGY + DISP + GCP (AU) -4.0\n TELAPSE 0:01\nfinal"
@@ -285,16 +333,30 @@ def test_dft_optimization_routes_nested_jobs_by_mode(
     with pytest.raises(ValueError, match="fresh calculation directory"):
         reader.generate_input("c", "both")
     (table,) = reader.read_output("c", "both")
+    assert table.name == "c_opt_energies_dft.csv"
     expected = pd.read_csv(table)
-    assert expected["stacking_mode"].tolist() == ["incl", "serr"]
-    assert expected.loc[0, "energy_eV_per_layer"] == pytest.approx(
-        -4 * HARTREE_TO_EV / 2
+    assert expected.n_atoms.tolist() == [4, 8]
+    assert expected.energy_eV.tolist() == pytest.approx(
+        [-4 * HARTREE_TO_EV] * 2
     )
-    assert expected.loc[1, "energy_eV_per_layer"] == pytest.approx(
+    assert expected.energy_rel_eV_per_atom.tolist() == pytest.approx(
+        [0, HARTREE_TO_EV / 2]
+    )
+    assert expected["stacking_mode"].tolist() == ["incl", "serr"]
+    assert expected.loc[0, "energy_eV_per_atom"] == pytest.approx(
         -4 * HARTREE_TO_EV / 4
+    )
+    assert expected.loc[1, "energy_eV_per_atom"] == pytest.approx(
+        -4 * HARTREE_TO_EV / 8
     )
     assert reader.read(str(base / "dft_incl")) == table
     pd.testing.assert_frame_equal(pd.read_csv(table), expected)
+    incl = base / "dft_incl/same/same.out"
+    incl.write_text(incl.read_text().replace("-4.0", "-1.0"))
+    reader.read_output("c", "incl")
+    assert pd.read_csv(table).energy_rel_eV_per_atom.tolist() == pytest.approx(
+        [HARTREE_TO_EV / 4, 0]
+    )
     saved = table.read_bytes()
     (base / "dft_serr/same/same.out").write_text("incomplete")
     with pytest.raises(RuntimeError, match="keeping existing"):
@@ -310,4 +372,11 @@ def test_dft_optimization_routes_nested_jobs_by_mode(
     out.write_text(out.read_text().replace("CLSTACK1", "unmatched"))
     with pytest.raises(ValueError, match="does not match"):
         reader.read_output("c", "incl")
+    assert table.read_bytes() == saved
+
+    legacy = base / "c_opt_energies_per_layer_dft.csv"
+    legacy.write_text("historical")
+    with pytest.raises(ValueError, match="Historical per-layer"):
+        reader.read_output("c", "both")
+    assert legacy.read_text() == "historical"
     assert table.read_bytes() == saved

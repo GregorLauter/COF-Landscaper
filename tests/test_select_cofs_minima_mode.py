@@ -16,6 +16,10 @@ def test_global_minima_returns_lowest_energy_pair(tmp_path: Path) -> None:
             {"z": 3.4, "L": 2.0, "energy_eV": -70446.719266},
             {"z": 3.0, "L": 1.0, "energy_eV": -70444.846268},
         ]
+    ).assign(
+        n_atoms=1,
+        energy_eV_per_atom=lambda x: x.energy_eV,
+        energy_rel_eV_per_atom=lambda x: x.energy_eV - x.energy_eV.min(),
     ).to_csv(csv_path, index=False)
 
     selections = cl.SelectCofs()._global_minima_from_csv(csv_path)
@@ -92,6 +96,10 @@ def test_run_global_autoselect_copies_global_minimum_cif(
             {"z": 3.4, "L": 2.0, "energy_eV": -70446.719266},
             {"z": 4.0, "L": 4.0, "energy_eV": -70445.000000},
         ]
+    ).assign(
+        n_atoms=1,
+        energy_eV_per_atom=lambda x: x.energy_eV,
+        energy_rel_eV_per_atom=lambda x: x.energy_eV - x.energy_eV.min(),
     ).to_csv(csv_dir / f"{cof_name}_sp_energies_serr.csv", index=False)
 
     input_folder = tmp_path / cof_name / f"2_{cof_name}_matrix" / "serr"
@@ -235,8 +243,16 @@ def test_energy_source_and_stale_selection(
         (matrix / f"c_z{z}_L000_incl.cif").touch()
     ase = root / "c_sp_energies_incl.csv"
     dft = root / "c_sp_energies_incl_dft.csv"
-    ase.write_text("z,L,energy_eV\n3.0,0,-2\n3.4,0,-1")
-    dft.write_text("z,L,energy_eV\n3.0,0,-1\n3.4,0,-2")
+    ase.write_text(
+        "z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+        "3.0,0,-2,1,-2,0.0\n"
+        "3.4,0,-1,1,-1,1.0\n"
+    )
+    dft.write_text(
+        "z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+        "3.0,0,-1,1,-1,1.0\n"
+        "3.4,0,-2,1,-2,0.0\n"
+    )
     selector = cl.SelectCofs()
 
     def select(
@@ -265,8 +281,14 @@ def test_shared_validation_reports_invalid_and_duplicate_rows(
 ) -> None:
     csv = tmp_path / "grid.csv"
     csv.write_text(
-        "structure,z,L,energy_eV\nwinner,3,0,-1\nwinner,3,0,-1\n"
-        "higher,3,1,4\nlost,4,0,NaN\nbadpos,4,1,inf\nbadneg,5,0,-inf\nbadcoord,inf,2,-100\n"
+        "structure,z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+        "winner,3,0,-1,1,-1,0.0\n"
+        "winner,3,0,-1,1,-1,0.0\n"
+        "higher,3,1,4,1,4,5.0\n"
+        "lost,4,0,NaN,1,NaN,nan\n"
+        "badpos,4,1,inf,1,inf,inf\n"
+        "badneg,5,0,-inf,1,-inf,-inf\n"
+        "badcoord,inf,2,-100,1,-100,-99.0\n"
     )
     selector = cl.SelectCofs()
     for select in (
@@ -289,13 +311,19 @@ def test_shared_validation_reports_invalid_and_duplicate_rows(
 
 
 @pytest.mark.parametrize(
-    "last", ["other,3,0,1", "same,3,0,1.0000000000000002"]
+    "last",
+    [
+        "other,3,0,1,1,1,0",
+        "same,3,0,1.0000000000000002,1,1.0000000000000002,2.220446049250313e-16",
+    ],
 )
 def test_conflicting_samples_rejected_by_plot_and_selection(
     tmp_path: Path, last: str
 ) -> None:
     csv = tmp_path / "cof_sp_energies_incl.csv"
-    csv.write_text(f"structure,z,L,energy_eV\nsame,3,0,1\n{last}\n")
+    csv.write_text(
+        f"structure,z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\nsame,3,0,1,1,1,0\n{last}\n"
+    )
     with pytest.raises(
         ValueError, match=r"Conflicting.*Check the underlying data"
     ):
@@ -312,7 +340,16 @@ def test_conflicting_samples_rejected_by_plot_and_selection(
 
 
 @pytest.mark.parametrize(
-    "source", ["", "z,L,energy_eV\n", "z,L,energy_eV\n3,0,-inf\n3,1,NaN\n"]
+    "source",
+    [
+        "",
+        ("z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"),
+        (
+            "z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+            "3,0,-inf,1,-inf,-inf\n"
+            "3,1,NaN,1,NaN,nan\n"
+        ),
+    ],
 )
 def test_empty_or_entirely_invalid_grid(tmp_path: Path, source: str) -> None:
     csv = tmp_path / "grid.csv"
@@ -329,14 +366,27 @@ def test_empty_or_entirely_invalid_grid(tmp_path: Path, source: str) -> None:
 def test_strict_neighbours_plateau_and_missing_axis(tmp_path: Path) -> None:
     csv = tmp_path / "grid.csv"
     csv.write_text(
-        "z,L,energy_eV\n3,0,0\n3,1,0\n3,1.1,4\n"
-        "4,0,3\n4,1,2\n4,1.1,3\n5,0,4\n5,1,3\n5,1.1,1\n"
+        "z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+        "3,0,0,1,0,0.0\n"
+        "3,1,0,1,0,0.0\n"
+        "3,1.1,4,1,4,4.0\n"
+        "4,0,3,1,3,3.0\n"
+        "4,1,2,1,2,2.0\n"
+        "4,1.1,3,1,3,3.0\n"
+        "5,0,4,1,4,4.0\n"
+        "5,1,3,1,3,3.0\n"
+        "5,1.1,1,1,1,1.0\n"
     )
     selector = cl.SelectCofs()
     assert selector._global_minima_from_csv(csv) == [(3, 0)]
     # Middle point is defeated by a diagonal; adjacent equal globals are not strict.
     assert selector._local_minima_from_csv(csv) == [(5, 1.1)]
-    csv.write_text("z,L,energy_eV\n3,0,1\n3,1,NaN\n3,1.1,2\n")
+    csv.write_text(
+        "z,L,energy_eV,n_atoms,energy_eV_per_atom,energy_rel_eV_per_atom\n"
+        "3,0,1,1,1,0.0\n"
+        "3,1,NaN,1,NaN,nan\n"
+        "3,1.1,2,1,2,1.0\n"
+    )
     with pytest.warns(UserWarning, match="Excluded non-finite"):
         assert (
             selector._local_minima_from_csv(csv) == []

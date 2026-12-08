@@ -25,12 +25,18 @@ from ase.optimize import LBFGS
 from .mace import _default_mace
 from .site_identity import (
     check_existing_layers,
-    layer_count,
     prepare_opt_layers,
     read_sites,
     write_sites,
 )
-from .utilities import optimization_layer_counts, positive_layer_count
+from .utilities import (
+    _ENERGY_FIELDS,
+    _normalize_energies,
+    _opt_energy_path,
+    _validate_energy_csv,
+    optimization_layer_counts,
+    positive_layer_count,
+)
 
 if TYPE_CHECKING:
     from ase.atoms import Atoms
@@ -272,6 +278,7 @@ class SinglePoint:
 
         energies_csv_path = csv_dir / f"{cof_name}_sp_energies_{mode_tag}.csv"
 
+        _validate_energy_csv(energies_csv_path, "structure", "z", "L")
         rows = []
         failed = []
 
@@ -286,6 +293,7 @@ class SinglePoint:
                         "structure": cif_path.stem,
                         "z": z,
                         "L": L,
+                        "n_atoms": len(atoms),
                         "energy_eV": e_ev,
                     }
                 )
@@ -302,8 +310,7 @@ class SinglePoint:
                 f"No single-point energies could be evaluated. First failure: {failed[0]}"
             )
         df = pd.DataFrame(rows).sort_values("structure").reset_index(drop=True)
-        min_e = float(df["energy_eV"].min())
-        df["energy_rel_eV"] = df["energy_eV"] - min_e
+        _normalize_energies(df)
         if failed and energies_csv_path.exists():
             raise RuntimeError(
                 f"Incomplete single-point results; keeping existing {energies_csv_path}. First failure: {failed[0]}"
@@ -764,7 +771,7 @@ class GeometryOpt:
         new_df: pd.DataFrame,
         csv_path: Path,
     ) -> pd.DataFrame:
-        """Merge fresh optimization energies with an existing per-layer CSV.
+        """Merge fresh optimization energies with an existing per-atom CSV.
 
         Args:
             new_df: Newly evaluated optimization-energy dataframe.
@@ -776,60 +783,27 @@ class GeometryOpt:
         columns = [
             "structure",
             "stacking_mode",
-            "energy_eV_per_layer",
-            "energy_rel_eV_per_layer",
+            *_ENERGY_FIELDS,
             "stopped_due_to_max_steps",
         ]
-        for col in columns:
-            if col not in new_df.columns:
-                new_df[col] = np.nan
-
         if csv_path.exists():
-            existing_df = pd.read_csv(csv_path)
-            for col in columns:
-                if col not in existing_df.columns:
-                    existing_df[col] = np.nan
-            existing_df = existing_df[columns]
-            existing_df["energy_eV_per_layer"] = pd.to_numeric(
-                existing_df["energy_eV_per_layer"], errors="coerce"
+            _validate_energy_csv(
+                csv_path,
+                "structure",
+                "stacking_mode",
+                "stopped_due_to_max_steps",
             )
-            existing_df["stopped_due_to_max_steps"] = (
-                existing_df["stopped_due_to_max_steps"]
-                .fillna(value=False)
-                .astype(bool)
-            )
-            modes_to_replace = set(new_df["stacking_mode"].astype(str))
-            existing_df = existing_df[
-                ~existing_df["stacking_mode"]
-                .astype(str)
-                .isin(modes_to_replace)
+            existing = pd.read_csv(csv_path, float_precision="round_trip")
+            preserved = existing[
+                ~existing["stacking_mode"].isin(new_df["stacking_mode"])
             ]
-        else:
-            existing_df = pd.DataFrame(columns=columns)
-
-        combined = pd.concat(
-            [existing_df, new_df[columns]],
-            ignore_index=True,
-        )
-        combined = combined.dropna(
-            subset=["structure", "stacking_mode", "energy_eV_per_layer"]
-        )
-        combined = combined.drop_duplicates(
+            if not preserved.empty:
+                new_df = pd.concat([new_df, preserved], ignore_index=True)
+        combined = new_df.drop_duplicates(
             subset=["stacking_mode", "structure"], keep="last"
-        )
-        combined = combined.sort_values(["stacking_mode", "structure"])
-        combined = combined.reset_index(drop=True)
-        combined["stopped_due_to_max_steps"] = (
-            combined["stopped_due_to_max_steps"]
-            .fillna(value=False)
-            .astype(bool)
-        )
-
-        min_e = float(combined["energy_eV_per_layer"].min())
-        combined["energy_rel_eV_per_layer"] = (
-            combined["energy_eV_per_layer"] - min_e
-        )
-        return combined
+        ).sort_values(["stacking_mode", "structure"], ignore_index=True)
+        _normalize_energies(combined)
+        return combined[columns]
 
     def _write_optimized_energy_csv(
         self,
@@ -852,6 +826,7 @@ class GeometryOpt:
         Raises:
             RuntimeError: If no optimized energies can be evaluated.
         """
+        csv_path = _opt_energy_path(output_base_path, cof_name)
         rows: list[dict[str, str | float]] = []
         failed: list[tuple[str, str]] = []
 
@@ -864,17 +839,15 @@ class GeometryOpt:
                 ):
                     continue
                 atoms = read_sites(cif_path, required=True)
-                layers = layer_count(atoms)
                 try:
                     atoms.calc = self.calc
-                    energy_ev_per_layer = (
-                        float(atoms.get_potential_energy()) / layers
-                    )
+                    energy_ev = float(atoms.get_potential_energy())
                     rows.append(
                         {
                             "structure": cif_path.stem,
                             "stacking_mode": mode_tag,
-                            "energy_eV_per_layer": energy_ev_per_layer,
+                            "n_atoms": len(atoms),
+                            "energy_eV": energy_ev,
                             "stopped_due_to_max_steps": (
                                 not convergence_map.get(
                                     (mode_tag, cif_path.stem), True
@@ -899,7 +872,6 @@ class GeometryOpt:
         )
 
         output_base_path.mkdir(parents=True, exist_ok=True)
-        csv_path = output_base_path / f"{cof_name}_opt_energies_per_layer.csv"
         if failed and csv_path.exists():
             raise RuntimeError(
                 f"Incomplete optimized energies; keeping existing {csv_path}. First failure: {failed[0]}"
@@ -934,7 +906,7 @@ class GeometryOpt:
         The method processes the selected serrated and/or inclined structures,
         relaxing both atomic coordinates and the complete unit cell using ASE and
         ``FrechetCellFilter``. Optimized structures are written to the standard
-        optimization folders and, by default, a consolidated per-layer energy CSV
+        optimization folders and, by default, a consolidated per-atom energy CSV
         records whether each structure reached the step limit without converging.
 
         Default folder behavior:
@@ -949,7 +921,7 @@ class GeometryOpt:
                 ``{cof_name}/4_{cof_name}_optimization``.
             input_base: Optional selection input base folder. Defaults to
                 ``{cof_name}/3_{cof_name}_landscape/selection``.
-            save_opt_energies_csv: Whether to write the consolidated per-layer
+            save_opt_energies_csv: Whether to write the consolidated per-atom
                 optimized-energy CSV. Defaults to ``True``.
             opt_layers_inclined: Positive target layer count for inclined selections.
             opt_layers_serrated: Positive even target layer count for serrated selections.
@@ -974,6 +946,8 @@ class GeometryOpt:
         modes = [
             Path(folder).name for folder in get_mode_folders(cof_name, mode)
         ]
+        if save_opt_energies_csv:
+            _opt_energy_path(output_base_path, cof_name)
         for tag in modes:
             for cif in (output_base_path / tag).glob("*.cif"):
                 check_existing_layers(cif, counts[tag])

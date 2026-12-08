@@ -2,7 +2,7 @@
 
 This module provides utilities to calculate interlayer distance (ILD) and
 interlayer slipping (ILS) from optimized COF structures, combine these
-geometrical descriptors with available per-layer energies, write consolidated
+geometrical descriptors with available per-atom energies, write consolidated
 structure-analysis tables, and visualize normal or postoptimized structures.
 
 Both the standard optimization stage and the PXRD-guided fixed-cell
@@ -31,7 +31,12 @@ from .site_identity import (
     write_structure_sites,
 )
 from .stacking_descriptors import DETAIL_FIELDS, stacking_metrics
-from .utilities import _in_notebook
+from .utilities import (
+    _ENERGY_FIELDS,
+    _in_notebook,
+    _opt_energy_path,
+    _validate_energy_csv,
+)
 
 
 class Supercell:
@@ -82,7 +87,7 @@ class AnalyzeStacking:
     ``{cof_name}/7_{cof_name}_postanalysis``.
 
     When matching optimization-energy data are available, absolute and relative
-    per-layer energies are included in the generated ``final_structures.csv``.
+    per-atom energies are included in the generated ``final_structures.csv``.
     """
 
     _FINAL_STRUCT_FIELDS: ClassVar[list[str]] = [
@@ -90,8 +95,7 @@ class AnalyzeStacking:
         "filename",
         "ILD",
         "ILS",
-        "energy_eV_per_layer",
-        "energy_rel_eV_per_layer",
+        *_ENERGY_FIELDS,
         *DETAIL_FIELDS,
     ]
 
@@ -153,7 +157,7 @@ class AnalyzeStacking:
                 f"{input_file}: {layers} layers; skipping detailed stacking descriptors (supported for one or two layers).",
                 stacklevel=2,
             )
-            return {"layers": layers}
+            return {"layers": layers, "n_atoms": len(atoms)}
         metrics = stacking_metrics(atoms)
         if (
             "near-boundary" in str(metrics["physical_image_status"])
@@ -163,14 +167,14 @@ class AnalyzeStacking:
                 f"{input_file}: near-boundary stacking image; the signed vector is sensitive to CIF rounding.",
                 stacklevel=2,
             )
-        return metrics
+        return {**metrics, "n_atoms": len(atoms)}
 
     def _load_energy_map(
         self,
         cof_name: str,
         input_base_path: Path,
         dft: bool,
-    ) -> dict[tuple[str, str], tuple[float, float]]:
+    ) -> dict[tuple[str, str], dict[str, float]]:
         """Load per-structure per-mode energies from optimization CSV.
 
         Args:
@@ -179,32 +183,25 @@ class AnalyzeStacking:
             dft: If `True`, load DFT energy CSV variant.
 
         Returns:
-            Mapping `(mode, structure) -> (absolute_energy, relative_energy)`.
+            Energy fields indexed by starting mode and structure stem.
         """
-        filename = (
-            f"{cof_name}_opt_energies_per_layer_dft.csv"
-            if dft
-            else f"{cof_name}_opt_energies_per_layer.csv"
-        )
-        csv_path = input_base_path / filename
+        csv_path = _opt_energy_path(input_base_path, cof_name, dft=dft)
         if not csv_path.exists():
             return {}
 
-        energies: dict[tuple[str, str], tuple[float, float]] = {}
+        energies = {}
         with csv_path.open(newline="") as handle:
-            reader = csv.DictReader(handle)
-            for row in reader:
+            for row in csv.DictReader(handle):
                 structure = (row.get("structure") or "").strip()
                 mode = (row.get("stacking_mode") or "").strip()
-                abs_e = row.get("energy_eV_per_layer")
-                rel_e = row.get("energy_rel_eV_per_layer")
                 if not structure or mode not in {"serr", "incl"}:
                     continue
-                if abs_e is None or rel_e is None:
-                    continue
                 try:
-                    energies[(mode, structure)] = (float(abs_e), float(rel_e))
-                except ValueError:
+                    energies[mode, structure] = {
+                        "n_atoms": int(row["n_atoms"]),
+                        **{key: float(row[key]) for key in _ENERGY_FIELDS[1:]},
+                    }
+                except (TypeError, ValueError):
                     continue
         return energies
 
@@ -212,12 +209,14 @@ class AnalyzeStacking:
         self,
         output_csv: Path,
         new_rows: list[dict[str, float | str]],
+        energy_map: dict[tuple[str, str], dict[str, float]],
     ) -> list[dict[str, float | str]]:
         """Merge new analysis rows with existing CSV rows by stacking mode.
 
         Args:
             output_csv: Existing output CSV path.
             new_rows: Freshly computed rows for current mode selection.
+            energy_map: Current optimisation energies for both modes.
 
         Returns:
             Sorted merged row list preserving untouched modes.
@@ -230,6 +229,7 @@ class AnalyzeStacking:
 
         preserved: list[dict[str, float | str]] = []
         if output_csv.exists():
+            _validate_energy_csv(output_csv, "Stacking", "filename", "layers")
             with output_csv.open(newline="") as handle:
                 reader = csv.DictReader(handle)
                 for row in reader:
@@ -239,6 +239,13 @@ class AnalyzeStacking:
                     if not row.get("layers"):
                         raise ValueError(
                             "Cannot merge historical stacking descriptors. Reanalyse both modes from identified CIFs or choose a new output folder."
+                        )
+                    current = energy_map.get(
+                        (mode, Path(row["filename"]).stem)
+                    )
+                    if current is not None:
+                        row.update(
+                            {key: str(value) for key, value in current.items()}
                         )
                     preserved.append(
                         {
@@ -271,7 +278,7 @@ class AnalyzeStacking:
         The method calculates mean normal interlayer distance (ILD) and shortest interlayer
         slipping (ILS) values for each structure and writes the results to a
         consolidated ``final_structures.csv`` file. When matching optimization-energy
-        data are available, absolute and relative per-layer energies are included.
+        data are available, absolute and relative per-atom energies are included.
         Cells above two layers retain their rows and energies with empty descriptors.
 
         The ``source`` argument selects the workflow stage to analyze:
@@ -305,7 +312,7 @@ class AnalyzeStacking:
         Returns:
             Display table with stacking mode, filename, and ILD and ILS formatted
             as strings to two decimal places (Å). The CSV retains full precision
-            and the per-layer energy columns, individual interfaces, stored-cell
+            and the per-atom energy columns, individual interfaces, stored-cell
             decomposition, translation residuals and periodic-image status.
 
         Raises:
@@ -345,20 +352,26 @@ class AnalyzeStacking:
             label = "Serrated" if selected_mode == "serr" else "Inclined"
             if print_values:
                 print(f"{label}:")
-                print(" ILD (Å)  ILS (Å)  Erel (eV)")
+                print(" ILD (Å)  ILS (Å)  Erel (eV/atom)")
             for input_file in files:
                 metrics = self._compute_metrics(input_file)
                 structure_name = os.path.splitext(
                     os.path.basename(input_file)
                 )[0]
-                energy_abs, energy_rel = energy_map.get(
-                    (selected_mode, structure_name),
-                    (float("nan"), float("nan")),
-                )
+                energy = energy_map.get((selected_mode, structure_name), {})
+                if (
+                    energy
+                    and "n_atoms" in metrics
+                    and energy["n_atoms"] != metrics["n_atoms"]
+                ):
+                    raise ValueError(
+                        f"Energy table atom count differs from {input_file}."
+                    )
+                energy_rel = energy.get("energy_rel_eV_per_atom", float("nan"))
 
                 if print_values:
                     rel_display = (
-                        "--" if np.isnan(energy_rel) else f"{energy_rel:.1f}"
+                        "--" if np.isnan(energy_rel) else f"{energy_rel:.6g}"
                     )
                     ild, ils = (
                         f"{float(metrics[k]):.2f}" if k in metrics else "--"
@@ -370,8 +383,7 @@ class AnalyzeStacking:
                         "Stacking": selected_mode,
                         "filename": os.path.basename(input_file),
                         **metrics,
-                        "energy_eV_per_layer": energy_abs,
-                        "energy_rel_eV_per_layer": energy_rel,
+                        **energy,
                     }
                 )
 
@@ -384,6 +396,7 @@ class AnalyzeStacking:
         merged_rows = self._merge_existing_rows(
             output_csv=output_csv,
             new_rows=rows,
+            energy_map=energy_map,
         )
 
         with open(output_csv, "w", newline="") as csvfile:
