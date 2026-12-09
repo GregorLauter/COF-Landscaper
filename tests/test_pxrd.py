@@ -1268,12 +1268,23 @@ def test_pxrd3d_plots_without_stacking_annotations(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("mode", "export_xy"), [("both", False), ("incl", True), ("serr", True)]
+    ("mode", "export_xy", "intensities", "expected_heights"),
+    [
+        ("both", False, [10, 10, 10], [15, 15, 15]),
+        ("incl", True, [10], [15]),
+        ("serr", True, [10, 25, 5], [6, 15, 3]),
+    ],
 )
 def test_screen_landscape(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, export_xy: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shown_figures: list[Figure],
+    mode: str,
+    export_xy: bool,
+    intensities: list[int],
+    expected_heights: list[int],
 ) -> None:
-    """Render real PDF pages and inspect their order, intensities and XY exports."""
+    """Check matrix pages against the standard comparison and unscaled XY export."""
     monkeypatch.chdir(tmp_path)
     module = importlib.import_module(cl.PXRD.__module__)
     exp = Path("experimental_pxrd")
@@ -1294,20 +1305,25 @@ def test_screen_landscape(
     monkeypatch.setattr(module, "XRDCalculator", _FakeCalculator)
     monkeypatch.setattr(module.Structure, "from_file", lambda _path: object())
     pattern = _FakePattern()
-    if mode == "incl":
-        pattern.x = pattern.x[:1]
-        pattern.y = pattern.y[:1]
-        monkeypatch.setattr(
-            _FakeCalculator, "get_pattern", lambda *_args, **_kwargs: pattern
-        )
+    pattern.x = pattern.x[: len(intensities)]
+    pattern.y = np.array(intensities, dtype=float)
+    monkeypatch.setattr(
+        _FakeCalculator, "get_pattern", lambda *_args, **_kwargs: pattern
+    )
 
     reference = tmp_path / "reference"
     reference.mkdir()
     (reference / "sample.cif").touch()
-    xy_dir = cl.PXRD().produce_xy(reference)
+    pxrd = cl.PXRD()
+    xy_dir = pxrd.produce_xy(reference)
     xy = np.loadtxt(Path(xy_dir) / "sample.xy")
-    heights = np.zeros(len(xy))
-    heights[xy[:, 1] > 0] = [15] if mode == "incl" else [3.75, 15, 0]
+    pxrd.plot_sim_vs_exp(
+        "cof", mode=tags[0], simulated_xy_folder=xy_dir, save=False
+    )
+    (figure,) = shown_figures
+    comparison = np.asarray(figure.axes[0].lines[1].get_xydata())
+    np.testing.assert_array_equal(comparison[:, 0], xy[:, 0])
+    np.testing.assert_allclose(comparison[xy[:, 1] > 0, 1], expected_heights)
     pages = []
     save = module.PdfPages.savefig
 
@@ -1319,20 +1335,19 @@ def test_screen_landscape(
             experimental, simulated = ax.lines
             assert not ax.collections
             np.testing.assert_array_equal(experimental.get_ydata(), [5, 15, 0])
-            np.testing.assert_array_equal(simulated.get_xdata(), xy[:, 0])
-            np.testing.assert_allclose(simulated.get_ydata(), heights)
+            np.testing.assert_array_equal(simulated.get_xydata(), comparison)
             assert ax.get_xlim() == (1.5, 30.0)
         save(pdf, fig, **kwargs)
 
     monkeypatch.setattr(module.PdfPages, "savefig", capture_page)
     if export_xy:
-        results = cl.PXRD().screen_landscape("cof", mode, export_xy=True)
+        results = pxrd.screen_landscape("cof", mode, export_xy=True)
     else:
         stale = Path("cof/3_cof_landscape/pxrd") / tags[0] / "xy/old.xy"
         stale.parent.mkdir(parents=True)
         stale.write_text("old data")
         with pytest.warns(UserWarning, match="landscape XY"):
-            results = cl.PXRD().screen_landscape("cof", mode)
+            results = pxrd.screen_landscape("cof", mode)
         assert stale.read_text() == "old data"
 
     labels = [

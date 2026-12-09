@@ -527,13 +527,9 @@ class PXRD:
         y: np.ndarray,
         xlim: tuple[float, float],
         exp_max: float,
-        *,
-        keep_flat_peaks: bool = False,
     ) -> np.ndarray:
-        """Scale baseline-shifted intensities, optionally retaining isolated or equal peaks."""
+        """Scale the baseline-shifted profile to the experimental maximum within xlim."""
         shifted = y - np.nanmin(y)
-        if keep_flat_peaks and np.all(shifted == 0):
-            shifted = y
         return shifted / self._visible_y_max(x, shifted, xlim) * exp_max
 
     def screen_landscape(
@@ -626,19 +622,10 @@ class PXRD:
                                 if export_xy
                                 else None,
                             )
-                            x = profile[:, 0]
-                            heights = np.zeros_like(x)
-                            if len(pattern.x):
-                                # Screening normalises the reflections before adding the zero baseline.
-                                heights[x.searchsorted(pattern.x)] = (
-                                    self._scale_simulated(
-                                        pattern.x,
-                                        pattern.y,
-                                        xlim,
-                                        exp_max,
-                                        keep_flat_peaks=True,
-                                    )
-                                )
+                            x, y = profile.T
+                            heights = self._scale_simulated(
+                                x, y, xlim, exp_max
+                            )
                             ax.plot(
                                 x_exp,
                                 y_exp,
