@@ -117,12 +117,98 @@ PXRD Analysis and Refinement
 ----------------------------
 
 Classes for simulated PXRD generation, comparison with experimental PXRD data,
-peak analysis, and PXRD-guided structural refinement.
+peak analysis, and optional peak-position-based cell correction.
 
 .. autosummary::
    :toctree: _autosummary
 
    coflandscaper.PXRD
+
+
+Peak-position cell correction
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Put one or more COF-Landscaper CIFs with explicit P1 atom, parent and
+layer identities and one experimental XY file in ``input/``. Run from its
+parent directory. Set the wavelength in Å to match the measurement.
+
+.. code-block:: python
+
+   pxrd = cl.PXRD(wavelength=1.5406)
+   pxrd.plot_sim_vs_exp()
+   regions = pxrd.suggest_peak_regions(n_basal_regions=2, refine_ild=True)
+   # regions[2] = None                      # exclude region 2
+   # regions[1] = ("basal", (4.0, 5.5))     # replace its window in degrees 2θ
+   pxrd.generate_corrected_cif(peak_regions=regions, model="both")
+
+Review the common windows in the preview. Each structure has its own
+indexed reflections. The default ``n_basal_regions=None`` keeps all eligible
+basal windows in ascending 2θ order. Stacking windows are additional and
+require ``refine_ild=True`` for automatic detection. Without a stacking
+assignment the perpendicular repeat stays fixed. You can also supply
+manual assignments with the same numbering. Use disjoint reflection groups.
+
+Choose ``"scale"`` or ``"angle"`` for a single model. The ``"both"`` option
+fits them independently from each input CIF and the same measurement.
+For offsets alone, ``pxrd.peak_position_diagnostics(peak_regions=regions)``
+returns region and summary tables without generating candidates.
+Use ``pxrd.plot_sim_vs_exp(xlim="region[1]")`` on the same instance to
+inspect a fitted region.
+
+The measured centre in each window comes from one bounded pseudo-Voigt
+peak (amplitude, centre, FWHM and mixing fraction) on a linear background.
+Select a window representing one experimental feature. Unresolved components,
+poor assignments or an incorrect wavelength can bias the centre. The fit
+does not refine the instrument or determine the correct indexing.
+
+Let :math:`A` have Cartesian lattice vectors as rows,
+:math:`n=(a\times b)/|a\times b|`, :math:`H=c\cdot n` and
+:math:`c_\parallel=c-Hn`. In the scale model multiply both basal vectors by
+:math:`s>0`. In the angle model keep both lengths and the direction of
+:math:`a`, and set
+:math:`b'=|b|(\cos\gamma'\,\hat a+\sin\gamma'\,(n\times\hat a))`,
+with :math:`0<\gamma'<\pi`. In either model :math:`c'=c_\parallel+tHn`;
+:math:`t>0` when stacking is adjusted and :math:`t=1` otherwise.
+Mean ILD is :math:`|tH|/N` for :math:`N` layers. Fractional coordinates stay
+fixed, so Cartesian bonds and the shortest-image physical ILS can change.
+Inspect the candidate before any separate fixed-cell relaxation.
+
+For a column of Miller indices :math:`h`,
+:math:`1/d_h^2=h^T(AA^T)^{-1}h` and
+:math:`q_h=2\arcsin(\lambda/(2d_h))` is converted to degrees.
+Each starting window defines a fixed set of positive-intensity reciprocal
+points. The two Friedel partners have equal intensities in pymatgen's real
+X-ray scattering model and are counted once with their combined weight.
+Other coincident contributions retain their individual weights and can split.
+At every trial metric pymatgen recalculates their unscaled intensities.
+For each region :math:`r`,
+:math:`\Delta_r=\sum_{h\in r}I_h q_h/\sum_{h\in r}I_h-q_{\rm exp,r}`.
+The objective is :math:`\sum_r\Delta_r^2` with equal weight per region;
+the reported RMSE is :math:`\sqrt{\sum_r\Delta_r^2/R}` for :math:`R` regions.
+
+Reports contain the six cell parameters (a, b, c in Å, then α, β, γ in
+degrees), mean ILD and ILS (Å), assigned indices, regional offsets,
+numerical diagnostics, warnings and file hashes. Both comparison PDFs use
+the atomic structure. The initial point is the input cell. Positive length factors are fitted
+in logarithmic coordinates and the basal angle increment in radians. A
+deficient local Jacobian flags an ambiguous candidate. Full rank alone cannot establish a unique global solution or an
+experimental uncertainty. Basal length changes greater than 3% and 10%
+trigger progressively stronger inspection advisories. ILS is unavailable
+for more than two layers or ambiguous periodic correspondence.
+Inspect the ``_scale.cif`` and ``_angle.cif`` candidates in ``corrected/``.
+Reports and plots are in ``analysis/``. To relax every candidate separately
+at fixed cell and inspect the results, use the following calls.
+
+.. code-block:: python
+
+   cl.GeometryOpt().run_fixed()
+   cl.AnalyzeStacking().analyze_folder("optimized")
+   pxrd.plot_sim_vs_exp(input_folder="optimized")
+
+The relaxed CIFs retain their filenames in ``optimized/``. Check convergence
+in ``energies.csv`` or ``analysis/final_structures.csv``. Relative energies
+refer only to the new batch. Original calculator settings are not inferred.
+Use a fresh directory for different inputs or settings.
 
 
 Optional CRYSTAL/DFT Workflow

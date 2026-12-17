@@ -1,7 +1,6 @@
 import csv
 import hashlib
 import importlib
-import warnings
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -168,25 +167,16 @@ def shown_figures(monkeypatch: pytest.MonkeyPatch) -> list[Figure]:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("source", "stage"),
-    [
-        ("opt", "5_cof-b_analysis"),
-        ("postopt", "7_cof-b_postanalysis"),
-    ],
-)
 def test_plot_sim_default_routing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     exported_xy: np.ndarray,
     shown_figures: list[Figure],
-    source: str,
-    stage: str,
 ) -> None:
     """Plot each mode's complete exported profile at the requested limits."""
     monkeypatch.chdir(tmp_path)
     pxrd = cl.PXRD()
-    root = Path("cof-b") / stage
+    root = Path("cof-b") / "5_cof-b_analysis"
     for selected_mode in ("serr", "incl"):
         xy_dir = root / "pxrd_xy" / selected_mode
         xy_dir.mkdir(parents=True)
@@ -194,7 +184,6 @@ def test_plot_sim_default_routing(
 
     outputs = pxrd.plot_sim(
         cof_name="cof-b",
-        source=source,
         xlim=(4, 6),
         show_stacking_values=False,
     )
@@ -611,7 +600,7 @@ def test_extract_peaks_filters_and_ranks(
 
 @pytest.mark.unit
 def test_peak_extraction_ignores_zero_baseline(tmp_path: Path) -> None:
-    """Whole-pattern and region extraction exclude zeros even with no cutoff."""
+    """Peak tables exclude zeros even with no intensity cutoff."""
     folder = tmp_path / "incl"
     folder.mkdir()
     pxrd = cl.PXRD(two_theta_range=(3.8, 4.2))
@@ -627,11 +616,6 @@ def test_peak_extraction_ignores_zero_baseline(tmp_path: Path) -> None:
         save_csv=False,
     )
     np.testing.assert_array_equal(peaks["two_theta_deg"], [4, 4.05])
-    for bounds, expected in [((3.9, 4.1), [4, 4.05]), ((4.1, 4.2), [])]:
-        regional = pxrd._extract_sim_peaks(
-            "sample", "incl", bounds, xy_folder=tmp_path
-        )
-        np.testing.assert_array_equal(regional["two_theta_deg"], expected)
 
 
 @pytest.mark.unit
@@ -671,122 +655,45 @@ def test_extract_peaks_raises_for_empty_folder(
 
 
 @pytest.mark.unit
-def test_postopt_run_routing_and_source_validation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """This test ensures postopt PXRD routing uses its dedicated stage folders."""
-    calls: list[tuple[Path, Path]] = []
-
-    def fake_produce_xy(
-        _self: cl.PXRD,
-        input_folder: str | Path,
-        output_folder: str | Path | None,
-        **_options: object,
-    ) -> str:
-        assert output_folder is not None
-        calls.append((Path(input_folder), Path(output_folder)))
-        return str(output_folder)
-
-    monkeypatch.setattr(cl.PXRD, "produce_xy", fake_produce_xy)
-    pxrd = cl.PXRD()
-    assert pxrd.run("cof-a", mode="serr", source="postopt") == {
-        "serr": "cof-a/7_cof-a_postanalysis/pxrd_xy/serr"
-    }
-    assert calls == [
-        (
-            Path("cof-a/6_cof-a_scaling/postopt/serr"),
-            Path("cof-a/7_cof-a_postanalysis/pxrd_xy/serr"),
-        )
-    ]
-    with pytest.raises(ValueError, match="source must be"):
-        pxrd.run("cof-a", source="invalid")
-
-
-@pytest.mark.unit
-def test_extract_peak_regions_normalizes_per_region_and_tracks_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """This test ensures regional peaks use local normalization and source-aware state."""
-    xy_dir = tmp_path / "cof-a" / "7_cof-a_postanalysis" / "pxrd_xy" / "serr"
-    xy_dir.mkdir(parents=True)
-    np.savetxt(xy_dir / "sample.xy", [[3.0, 0.011], [3.5, 14.006], [8.0, 5.0]])
-    monkeypatch.chdir(tmp_path)
-    pxrd = cl.PXRD()
-    monkeypatch.setattr(
-        pxrd,
-        "_fit_exp_peak",
-        lambda **_kwargs: {"two_theta": 3.4, "intensity": 10.0, "sigma": 0.1},
-    )
-    peak_data = pxrd.extract_peak_regions(
-        cof_name="cof-a",
-        mode="serr",
-        peak_regions=[(2.5, 4.0), (7.5, 8.5)],
-        source="postopt",
-    )
-    assert (
-        peak_data["sample"] is pxrd._peak_data_by_structure["serr", "sample"]
-    )
-    assert pxrd._peak_workflow == (Path("cof-a").resolve(), "postopt")
-    structure_data = peak_data["sample"]
-    assert list(structure_data.columns) == [
-        "region",
-        "region_min",
-        "region_max",
-        "source",
-        "two_theta",
-        "intensity",
-        "relative_intensity",
-    ]
-    exp_rows = structure_data[structure_data["source"] == "exp"]
-    assert len(exp_rows) == 2
-    assert exp_rows["intensity"].isna().all()
-    assert exp_rows["relative_intensity"].isna().all()
-    sim_rows = structure_data[structure_data["source"] == "sim"]
-    assert len(sim_rows) == 2
-    assert sim_rows.loc[
-        sim_rows["two_theta"] == 3.5, "relative_intensity"
-    ].item() == pytest.approx(100.0)
-    assert sim_rows.loc[
-        sim_rows["two_theta"] == 8.0, "relative_intensity"
-    ].item() == pytest.approx(100.0)
-    assert (
-        tmp_path
-        / "cof-a"
-        / "7_cof-a_postanalysis"
-        / "pxrd_peaks"
-        / "serr"
-        / "sample_regions.csv"
-    ).exists()
-
-
-@pytest.mark.unit
 def test_peak_position_diagnostics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Use extracted regions, including blends and structures with no matches."""
     monkeypatch.chdir(tmp_path)
     pxrd = cl.PXRD()
-    with pytest.raises(ValueError, match="extract_peak_regions"):
-        pxrd.peak_position_diagnostics()
 
     folder = Path("patterns/incl")
     folder.mkdir(parents=True)
-    np.savetxt(folder / "layer.xy", [[4.0, 10.0], [4.4, 30.0], [9.8, 20.0]])
-    np.savetxt(folder / "unmatched.xy", [[2, 100]])
+    for stem, length in (("layer", 4.0), ("unmatched", 2.0)):
+        write(folder / f"{stem}.cif", Atoms("C", cell=[length] * 3, pbc=True))
+    exp = tmp_path / "test.xy"
+    np.savetxt(exp, [[3, 1], [25, 2]])
     bounds = [(3.0, 5.0), (9.0, 11.0), (24.0, 26.0)]
     monkeypatch.setattr(
-        pxrd,
-        "_fit_exp_peak",
-        lambda *, peak_range, **_kw: {"two_theta": np.mean(peak_range)},
+        pxrd, "_fit_exp_peak", lambda _x, _y, bounds: np.mean(bounds)
     )
-    stored = pxrd.extract_peak_regions(
-        "cof", "incl", bounds, xy_folder="patterns"
-    )
-    original = {name: frame.copy() for name, frame in stored.items()}
+    import coflandscaper._internal.pxrd as pxrd_module
+
     monkeypatch.setattr(
-        pxrd, "_fit_exp_peak", lambda **_kw: pytest.fail("unexpected refit")
+        pxrd_module,
+        "_indexed_regions",
+        lambda struct, *_: (
+            [
+                (4.0, (1, 0, 0), 10.0),
+                (4.4, (0, 1, 0), 30.0),
+                (9.8, (0, 0, 1), 20.0),
+            ]
+            if struct.lattice.a == 4
+            else []
+        ),
     )
-    regions, summary = pxrd.peak_position_diagnostics()
+    regions, summary = pxrd.peak_position_diagnostics(
+        "cof",
+        "incl",
+        peak_regions=bounds,
+        input_folder="patterns",
+        exp_xy_file=exp,
+    )
     layer = regions[regions["structure"] == "layer"]
     assert layer["region"].tolist() == [1, 2, 3]
     np.testing.assert_array_equal(layer[["region_min", "region_max"]], bounds)
@@ -809,297 +716,20 @@ def test_peak_position_diagnostics(
     stats = ["mean_delta_deg", "min_delta_deg", "max_delta_deg"]
     np.testing.assert_allclose(summary.loc["layer", stats], [0.05, -0.2, 0.3])
     assert summary.loc["unmatched", stats].isna().all()
-    for name, frame in original.items():
-        pd.testing.assert_frame_equal(stored[name], frame)
-    assert not list(tmp_path.rglob("*.cif"))
-
-
-@pytest.mark.unit
-def test_sim_peak_centroid_and_median_scale_factor() -> None:
-    """This test ensures PXRD centroids and Bragg-law median scaling remain deterministic."""
-    pxrd = cl.PXRD()
-    two_peaks = pd.DataFrame(
-        {
-            "two_theta_deg": [3.8846, 3.8948],
-            "relative_intensity": [100.0, 99.97],
-        }
-    )
-    assert pxrd._sim_peak_centroid(two_peaks) == pytest.approx(
-        3.8897, abs=0.0001
-    )
-    assert pxrd._sim_peak_centroid(two_peaks.iloc[:1]) == pytest.approx(3.8846)
-    with pytest.raises(ValueError, match="No retained"):
-        pxrd._sim_peak_centroid(two_peaks.iloc[:0])
-
-    factors = [1.0245, 1.0152, 1.0230, 1.0246]
-    rows: list[dict[str, float | int | str]] = []
-    for region, factor in enumerate(factors, start=1):
-        exp_theta = 4.0
-        sim_theta = np.degrees(
-            2 * np.arcsin(factor * np.sin(np.radians(exp_theta / 2)))
-        )
-        rows.extend(
-            [
-                {
-                    "region": region,
-                    "source": "exp",
-                    "two_theta": exp_theta,
-                    "relative_intensity": np.nan,
-                },
-                {
-                    "region": region,
-                    "source": "sim",
-                    "two_theta": sim_theta,
-                    "relative_intensity": 100.0,
-                },
-            ]
-        )
-    assert pxrd._median_scale_factor(pd.DataFrame(rows)) == pytest.approx(
-        1.02375, abs=0.0001
-    )
-    with pytest.raises(ValueError, match="No valid"):
-        pxrd._median_scale_factor(
-            pd.DataFrame(
-                columns=["region", "source", "two_theta", "relative_intensity"]
-            )
-        )
-
-
-def _ase_stage(folder: Path) -> None:
-    (folder / "optimization_provenance.json").write_text(
-        '{"route":"ASE","calculator":"ase.calculators.emt.EMT","settings":{"parameters":{"asap_cutoff":false}}}'
-    )
-
-
-def _record_scaling_inputs(
-    pxrd: cl.PXRD, root: Path, tag: str, stem: str
-) -> None:
-    _ase_stage(root / f"4_{root.name}_optimization")
-    cif = root / f"4_{root.name}_optimization" / tag / f"{stem}.cif"
-    xy = root / f"5_{root.name}_analysis" / "pxrd_xy" / tag / f"{stem}.xy"
-    xy.parent.mkdir(parents=True, exist_ok=True)
-    xy.write_text("4 100")
-    pxrd._scaling_inputs[tag, stem] = (
-        hashlib.sha256(
-            (cif.parent.parent / "optimization_provenance.json").read_bytes()
-        ).digest(),
-        hashlib.sha256(cif.read_bytes()).digest(),
-        hashlib.sha256(xy.read_bytes()).digest(),
-    )
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("layers", [1, 4])
-def test_generate_scaled_cif_scales_in_plane_vectors(
-    layers: int,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """This test ensures scaled CIF generation changes only in-plane cell vectors."""
-    monkeypatch.chdir(tmp_path)
-    source_dir = tmp_path / "cof-a" / "4_cof-a_optimization" / "serr"
-    source_dir.mkdir(parents=True)
-    source_path = source_dir / "original_structure.cif"
-    original = Atoms(
-        "C", positions=[[1.0, 2.0, 3.0]], cell=[10.0, 20.0, 30.0], pbc=True
-    )
-    from coflandscaper._internal.site_identity import (
-        SITE_ID,
-        prepare_opt_layers,
-        read_sites,
-        write_sites,
-    )
-
-    original.new_array(SITE_ID, np.array(["CCL0L0P1N1"]))
-    original = prepare_opt_layers(original, layers)
-    write_sites(source_path, original)
-    pxrd = cl.PXRD()
-    pxrd._peak_workflow = (tmp_path / "cof-a", "opt")
-    pxrd._peak_data_by_structure = {
-        ("serr", "original_structure"): pd.DataFrame(
-            {
-                "region": [1],
-                "source": ["exp"],
-                "two_theta": [4.0],
-                "relative_intensity": [np.nan],
-            }
-        )
-    }
-    _record_scaling_inputs(
-        pxrd, tmp_path / "cof-a", "serr", "original_structure"
-    )
-    monkeypatch.setattr(pxrd, "_median_scale_factor", lambda _data: 1.0237)
-    with pytest.warns(UserWarning, match="interlayer spacing"):
-        output = Path(
-            pxrd.generate_scaled_cif("cof-a", "serr")["original_structure"]
-        )
-    scaled = read_sites(output, required=True)
-    np.testing.assert_array_equal(
-        scaled.arrays[SITE_ID], original.arrays[SITE_ID]
-    )
-    assert output == Path(
-        "cof-a/6_cof-a_scaling/scaling/serr/original_structure_1.0237.cif"
-    )
-    assert scaled.cell.lengths() == pytest.approx(
-        [10.237, 20.474, 30.0 * layers]
-    )
-    assert scaled.positions[0] == pytest.approx([1.0237, 2.0474, 3.0])
-    assert capsys.readouterr().out == ""
-    with pytest.warns(UserWarning, match="interlayer spacing"):
-        pxrd.generate_scaled_cif("cof-a", "serr", print_scale_factor=True)
-    assert capsys.readouterr().out == (
-        "Applied in-plane scale factor: 1.0237 (+2.37%)\n"
-    )
-
-    from ase.calculators.emt import EMT
-    from ase.optimize import LBFGS
-
-    monkeypatch.setattr(LBFGS, "run", lambda *_args, **_kwargs: True)
-    cl.GeometryOpt(calculator=EMT()).run_fixed("cof-a", "serr")
-    relaxed = read_sites(
-        Path("cof-a/6_cof-a_scaling/postopt/serr") / output.name, required=True
-    )
-    np.testing.assert_allclose(relaxed.cell.array, scaled.cell.array)
-    np.testing.assert_array_equal(
-        relaxed.arrays[SITE_ID], scaled.arrays[SITE_ID]
-    )
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("factor", "level"),
-    [
-        (0.8999, "exceeding 10%"),
-        (0.90, "exceeds 3%"),
-        (0.9699, "exceeds 3%"),
-        (0.97, None),
-        (1.03, None),
-        (1.0301, "exceeds 3%"),
-        (1.10, "exceeds 3%"),
-        (1.1001, "exceeding 10%"),
-    ],
-)
-def test_scaling_warnings(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    factor: float,
-    level: str | None,
-) -> None:
-    """Both warning levels are advisory and use strict percentage thresholds."""
-    monkeypatch.chdir(tmp_path)
-    folder = Path("cof/4_cof_optimization/incl")
-    folder.mkdir(parents=True)
-    write(folder / "sample.cif", Atoms("C", cell=[10, 10, 15], pbc=True))
-    pxrd = cl.PXRD()
-    pxrd._peak_workflow = (tmp_path / "cof", "opt")
-    pxrd._peak_data_by_structure = {
-        ("incl", "sample"): pd.DataFrame({"region": [1]})
-    }
-    _record_scaling_inputs(pxrd, tmp_path / "cof", "incl", "sample")
-    monkeypatch.setattr(pxrd, "_median_scale_factor", lambda _data: factor)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        output = pxrd.generate_scaled_cif("cof", "incl")["sample"]
-    assert Path(output).is_file()
-    advisory, *corrections = caught
-    assert "scale_regions" in str(advisory.message)
-    assert "keeping c fixed" in str(advisory.message)
-    assert "interlayer spacing" in str(advisory.message)
-    assert "All extracted regions" in str(advisory.message)
-    if level is None:
-        assert not corrections
-    else:
-        (warning,) = corrections
-        message = str(warning.message)
-        assert level in message
-        assert f"{factor} ({(factor - 1) * 100:+.2f}%)" in message
-        assert "Visually inspect" in message
-        assert "bond distortion and layer buckling" in message
-
-
-@pytest.mark.unit
-def test_generate_scaled_cif_requires_peak_data_and_explicit_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """This test ensures scaled CIF selection uses current peak-data state."""
-    monkeypatch.chdir(tmp_path)
-    source_dir = tmp_path / "cof-a" / "4_cof-a_optimization" / "serr"
-    source_dir.mkdir(parents=True)
-    _ase_stage(source_dir.parent)
-    pxrd = cl.PXRD()
-    pxrd._peak_workflow = (tmp_path / "cof-a", "opt")
-    pxrd._peak_data_by_structure = {
-        ("serr", "b"): pd.DataFrame({"region": [1]}),
-    }
-    with (
-        pytest.warns(UserWarning, match="interlayer spacing"),
-        pytest.raises(FileNotFoundError, match="No CIF files"),
-    ):
-        pxrd.generate_scaled_cif("cof-a", "serr")
-    for name in ["a.cif", "b.cif"]:
-        write(source_dir / name, Atoms("C", cell=[5, 5, 5], pbc=True))
-    _record_scaling_inputs(pxrd, tmp_path / "cof-a", "serr", "b")
-    monkeypatch.setattr(pxrd, "_median_scale_factor", lambda _data: 1.0)
-    with pytest.warns(UserWarning, match="interlayer spacing"):
-        assert (
-            Path(
-                pxrd.generate_scaled_cif("cof-a", "serr", source_cif="b.cif")[
-                    "b"
-                ]
-            ).name
-            == "b_1.0000.cif"
-        )
-
-
-@pytest.mark.unit
-def test_generate_scaled_cif_uses_selected_scale_regions(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """This test ensures only selected extracted regions reach scaling."""
-    pxrd = cl.PXRD()
-    peak_data = pd.DataFrame(
-        {
-            "region": [1, 2],
-            "source": ["exp", "exp"],
-            "two_theta": [4.0, 5.0],
-            "relative_intensity": [np.nan, np.nan],
-        }
-    )
-    pxrd._peak_workflow = (tmp_path / "cof-a", "opt")
-    pxrd._peak_data_by_structure = {("serr", "structure"): peak_data}
-    captured: list[pd.DataFrame] = []
-
-    def capture_scale_factor(data: pd.DataFrame) -> float:
-        captured.append(data)
-        return 1.0
-
-    monkeypatch.setattr(pxrd, "_median_scale_factor", capture_scale_factor)
-    source_dir = tmp_path / "cof-a" / "4_cof-a_optimization" / "serr"
-    source_dir.mkdir(parents=True)
-    write(source_dir / "structure.cif", Atoms("C", cell=[1, 1, 1], pbc=True))
-    monkeypatch.chdir(tmp_path)
-    _record_scaling_inputs(pxrd, tmp_path / "cof-a", "serr", "structure")
-    with pytest.warns(UserWarning, match="interlayer spacing") as caught:
-        pxrd.generate_scaled_cif("cof-a", "serr", scale_regions=[2])
-    assert len(caught) == 1
-    assert "All extracted regions" not in str(caught[0].message)
-    assert captured[0]["region"].unique().tolist() == [2]
+    assert not Path("corrected").exists()
+    assert len(list(tmp_path.rglob("*.cif"))) == 2
 
 
 @pytest.mark.unit
 def test_plot_sim_vs_exp_rejects_stale_peak_data_source() -> None:
-    """This test ensures postopt plots never annotate peak data extracted from opt."""
+    """Do not annotate a different COF with previously fitted peak data."""
     pxrd = cl.PXRD()
     pxrd._peak_data_by_structure = {
         ("serr", "sample"): pd.DataFrame({"region": [1]})
     }
-    pxrd._peak_workflow = (Path("cof-a").resolve(), "opt")
+    pxrd._peak_workflow = Path("cof-a").resolve()
     with pytest.raises(ValueError, match="different COF or structure source"):
-        pxrd.plot_sim_vs_exp(
-            "cof-a", mode="serr", source="postopt", show=False
-        )
+        pxrd.plot_sim_vs_exp("cof-b", mode="serr", show=False)
 
 
 @pytest.mark.unit
@@ -1123,7 +753,13 @@ def test_plot_region_selector_requires_current_peak_data(
             {"region": [1], "region_min": [3.0], "region_max": [5.0]}
         )
     }
-    pxrd._peak_workflow = (Path("cof-a").resolve(), "opt")
+    pxrd._peak_workflow = Path("cof-a").resolve()
+    pxrd._peak_scan = (
+        exp_file,
+        hashlib.sha256(exp_file.read_bytes()).digest(),
+        pxrd._wavelength,
+        pxrd._two_theta_range,
+    )
     with pytest.raises(ValueError, match="does not exist"):
         pxrd.plot_sim_vs_exp(
             "cof-a",
@@ -1137,21 +773,19 @@ def test_plot_region_selector_requires_current_peak_data(
 
 
 @pytest.mark.unit
-def test_extract_peaks_postopt_uses_postanalysis_folder(
+def test_extract_peaks_uses_analysis_folder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """This test ensures postopt peak CSV extraction uses postanalysis input and output roots."""
-    xy_dir = tmp_path / "cof-a" / "7_cof-a_postanalysis" / "pxrd_xy" / "incl"
+    """Simulated peak tables use the standard analysis directory."""
+    xy_dir = tmp_path / "cof-a" / "5_cof-a_analysis" / "pxrd_xy" / "incl"
     xy_dir.mkdir(parents=True)
     np.savetxt(xy_dir / "sample.xy", [[5.0, 1.0]])
     monkeypatch.chdir(tmp_path)
-    cl.PXRD().extract_peaks(
-        "cof-a", mode="incl", source="postopt", print_peaks=False
-    )
+    cl.PXRD().extract_peaks("cof-a", mode="incl", print_peaks=False)
     assert (
         tmp_path
         / "cof-a"
-        / "7_cof-a_postanalysis"
+        / "5_cof-a_analysis"
         / "pxrd_peaks"
         / "incl"
         / "sample_all.csv"
@@ -1390,97 +1024,3 @@ def test_screen_landscape_requires_labelled_matrix(
     (folder / "unknown.cif").touch()
     with pytest.raises(ValueError, match=r"unknown\.cif"):
         pxrd.screen_landscape("sample", "incl", exp_xy_file=exp)
-
-
-@pytest.mark.unit
-def test_shared_stems_and_scaling_provenance(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    shown_figures: list[Figure],
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    pxrd = cl.PXRD()
-    root = Path("sample/5_sample_analysis")
-    exp = tmp_path / "exp.xy"
-    np.savetxt(exp, [[4, 1], [5, 3], [6, 1]])
-    monkeypatch.setattr(
-        pxrd, "_fit_exp_peak", lambda **_kwargs: {"two_theta": 5.0}
-    )
-    for tag, theta in [("serr", 4.9), ("incl", 5.1)]:
-        folder = root / "pxrd_xy" / tag
-        folder.mkdir(parents=True)
-        np.savetxt(
-            folder / "same.xy", np.array([[4, 0], [theta, 100], [6, 0]])
-        )
-        np.savetxt(
-            folder / f"{tag}only.xy", np.array([[4, 0], [theta, 100], [6, 0]])
-        )
-        cif = Path("sample/4_sample_optimization") / tag / "same.cif"
-        cif.parent.mkdir(parents=True)
-        write(cif, Atoms("C", cell=[5, 5, 6], pbc=True))
-
-    def extract(*, source: str = "opt") -> None:
-        result = pxrd.extract_peak_regions(
-            "sample",
-            "both",
-            [(4, 6)],
-            xy_folder=root / "pxrd_xy",
-            source=source,
-        )
-        assert {"serr/same", "incl/same"} <= result.keys()
-
-    stage = Path("sample/4_sample_optimization")
-    _ase_stage(stage)
-    extract()
-    regions, summary = pxrd.peak_position_diagnostics()
-    assert len(summary) == 4
-    offsets = regions[regions["structure"] == "same"].set_index("mode")
-    assert offsets.loc["serr", "delta_two_theta_deg"] == pytest.approx(-0.1)
-    assert offsets.loc["incl", "delta_two_theta_deg"] == pytest.approx(0.1)
-    assert not (root / "pxrd_peaks/incl/serronly_regions.csv").exists()
-    with pytest.raises(ValueError, match="this COF"):
-        pxrd.generate_scaled_cif("other", "both")
-    with pytest.warns(UserWarning, match="interlayer spacing"):
-        outputs = pxrd.generate_scaled_cif(
-            "sample", "both", source_cif="same.cif"
-        )
-    assert set(outputs) == {"serr/same", "incl/same"}
-    with pytest.raises(ValueError, match="must name"):
-        pxrd.generate_scaled_cif(
-            "sample", "incl", source_cif="../serr/same.cif"
-        )
-    with (Path("sample/4_sample_optimization/incl/same.cif")).open("a") as f:
-        f.write("\n# replaced\n")
-    with (
-        pytest.warns(UserWarning, match="interlayer spacing"),
-        pytest.raises(ValueError, match="provenance"),
-    ):
-        pxrd.generate_scaled_cif("sample", "incl")
-    extract(source="postopt")
-    with pytest.raises(ValueError, match="optimized ASE"):
-        pxrd.generate_scaled_cif("sample", "incl")
-    marker = stage / "optimization_provenance.json"
-    marker.unlink()
-    extract()
-    with pytest.raises(ValueError, match="provenance"):
-        pxrd.generate_scaled_cif("sample", "incl")
-    marker.write_text(
-        '{"route":"CRYSTAL23","calculator":"CRYSTAL23","settings":{"post_block":"BASISSET"}}'
-    )
-    with pytest.raises(ValueError, match="provenance"):
-        pxrd.generate_scaled_cif("sample", "incl")
-    plots = pxrd.plot_sim_vs_exp(
-        "sample",
-        "both",
-        exp_xy_file=exp,
-        simulated_xy_folder=root / "pxrd_xy",
-        output_folder="plots",
-        xlim="region[1]",
-        show=False,
-        show_stacking_values=False,
-    )
-    assert not shown_figures
-    for tag in ("incl", "serr"):
-        out = Path("plots") / tag / "same_region1.pdf"
-        assert str(out) in plots
-        assert out.is_file()

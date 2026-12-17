@@ -3,18 +3,16 @@
 This module provides utilities to calculate interlayer distance (ILD) and
 interlayer slipping (ILS) from optimized COF structures, combine these
 geometrical descriptors with available per-atom energies, write consolidated
-structure-analysis tables, and visualize normal or postoptimized structures.
-
-Both the standard optimization stage and the PXRD-guided fixed-cell
-postoptimization stage are supported.
+structure-analysis tables, and visualize optimized structures in standard
+workflow directories or independent folders.
 """
 
 from __future__ import annotations
 
 import csv
 import os
-import warnings
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -36,9 +34,11 @@ from .utilities import (
     _ENERGY_FIELDS,
     _check_stage,
     _in_notebook,
+    _NotebookTable,
     _opt_energy_path,
     _read_provenance,
     _validate_energy_csv,
+    _warn,
 )
 
 
@@ -82,12 +82,8 @@ class AnalyzeStacking:
     distance (ILD) and interlayer slipping (ILS) are calculated using the
     physical normal gaps and shortest basal registry shifts.
 
-    For ``source="opt"``, structures are read from the normal optimization stage
-    and results are written under ``{cof_name}/5_{cof_name}_analysis``.
-
-    For ``source="postopt"``, structures are read from the PXRD-guided fixed-cell
-    postoptimization stage and results are written under
-    ``{cof_name}/7_{cof_name}_postanalysis``.
+    Use analyze() for stages 4 and 5, or analyze_folder() for standalone
+    fixed-cell relaxation and CRYSTAL23 refinement results.
 
     When matching optimization-energy data are available, absolute and relative
     per-atom energies are included in the generated ``final_structures.csv``.
@@ -150,9 +146,9 @@ class AnalyzeStacking:
         atoms = read_sites(input_file, required=True)
         layers = layer_count(atoms)
         if layers > 2:
-            warnings.warn(
+            _warn(
                 f"{input_file}: {layers} layers; skipping detailed stacking descriptors (supported for one or two layers).",
-                stacklevel=2,
+                notebook_message=f"{Path(input_file).name}: {layers} layers. Stacking descriptors require one or two layers.",
             )
             return {"layers": layers, "n_atoms": len(atoms)}
         metrics = stacking_metrics(atoms)
@@ -160,9 +156,9 @@ class AnalyzeStacking:
             "near-boundary" in str(metrics["physical_image_status"])
             or metrics["internal_image_status"] == "near-boundary"
         ):
-            warnings.warn(
+            _warn(
                 f"{input_file}: near-boundary stacking image; the signed vector is sensitive to CIF rounding.",
-                stacklevel=2,
+                notebook_message=f"{Path(input_file).name}: Near a stacking image boundary. CIF rounding can change the signed vector.",
             )
         return {**metrics, "n_atoms": len(atoms)}
 
@@ -193,7 +189,14 @@ class AnalyzeStacking:
         _validate_energy_csv(csv_path, "structure", "stacking_mode", *fields)
         energies = {}
         with csv_path.open(newline="") as handle:
-            for row in csv.DictReader(handle):
+            reader = csv.DictReader(handle)
+            columns = reader.fieldnames or ()
+            if (
+                provenance.get("route") == "ASE"
+                and "stopped_due_to_max_steps" in columns
+            ):
+                fields = ("stopped_due_to_max_steps",)
+            for row in reader:
                 structure = (row.get("structure") or "").strip()
                 mode = (row.get("stacking_mode") or "").strip()
                 if not structure or mode not in {"serr", "incl"}:
@@ -207,6 +210,60 @@ class AnalyzeStacking:
                 except (TypeError, ValueError):
                     continue
         return energies
+
+    @staticmethod
+    def _display_summary(
+        data: pd.DataFrame,
+        *,
+        details: dict[tuple[str, str], dict[str, float | str]] | None = None,
+    ) -> tuple[pd.DataFrame, dict[str, int]]:
+        """Show recorded status and energies without changing their reference."""
+        summary = pd.DataFrame(index=data.index)
+        if "Stacking" in data and data["Stacking"].notna().any():
+            summary["Stacking"] = data["Stacking"]
+        summary["Structure"] = data["filename"].map(
+            lambda name: Path(name).stem
+        )
+        decimals = {"ILD (Å)": 2, "ILS (Å)": 2}
+        for key in ("ILD", "ILS"):
+            summary[f"{key} (Å)"] = data[key]
+        # The standard four-column result omits the slip components and energies.
+        if details is not None:
+            data = pd.DataFrame(
+                [
+                    details.get(key, {})
+                    for key in zip(
+                        summary["Stacking"], summary["Structure"], strict=True
+                    )
+                ],
+                index=summary.index,
+            )
+        for key, label in (
+            ("inclined_magnitude", "ILS inclined (Å)"),
+            ("mean_internal", "ILS serrated (Å)"),
+        ):
+            summary[label] = data.get(key, np.nan)
+            decimals[label] = 2
+        for key, label, factor, places in (
+            ("energy_eV_per_atom", "E (eV/atom)", 1, 4),
+            ("energy_rel_eV_per_atom", "ΔE (meV/atom)", 1000, 2),
+        ):
+            if key in data:
+                values = pd.to_numeric(data[key], errors="coerce")
+                if values.notna().any():
+                    summary[label] = values * factor
+                    decimals[label] = places
+        if "optimization_status" in data:
+            summary["Converged"] = data["optimization_status"].map(
+                {"converged": "Yes", "unconverged": "No"}
+            )
+        elif "stopped_due_to_max_steps" in data:
+            summary["Converged"] = data["stopped_due_to_max_steps"].map(
+                {False: "Yes", True: "No", "False": "Yes", "True": "No"}
+            )
+        if "Converged" in summary and summary["Converged"].isna().all():
+            del summary["Converged"]
+        return summary, decimals
 
     def _merge_existing_rows(
         self,
@@ -314,11 +371,19 @@ class AnalyzeStacking:
         """Analyze identified CIFs in a flat folder without assigning a stacking mode.
 
         The optional energies.csv beside the input folder is joined by structure
-        stem. An explicit energy_csv must exist and have matching optimization
-        provenance. Without an energy table, only geometry is reported.
+        stem, retaining ASE step-limit flags or CRYSTAL23 status fields.
+        An explicit energy_csv must exist and have matching optimization
+        provenance. CRYSTAL23 energies belong only to optimized/ beside the
+        energy table. Fixed-cell ASE energies require the recorded output
+        folder. Both workflows preserve the input filenames.
+        A fixed-cell batch requires its energy table. Other folders without
+        energy data report geometry alone.
         Returns the full table and saves final_structures.csv in the sibling
         analysis/ directory, or in output_folder. Cells above two layers retain
         their atom/layer counts and energies, with empty stacking descriptors.
+        Notebooks show ILD, ILS, inclined and serrated slip components in Å
+        and available relative energies in meV/atom.
+        The returned data and CSV retain eV/atom.
         """
         folder = Path(input_folder)
         output = (
@@ -339,7 +404,11 @@ class AnalyzeStacking:
             if provenance and provenance["route"] == "CRYSTAL23"
             else ()
         )
-        if csv_path.is_file() or energy_csv is not None:
+        if (
+            csv_path.is_file()
+            or energy_csv is not None
+            or (provenance and provenance.get("fixed_cell"))
+        ):
             if not csv_path.is_file():
                 raise FileNotFoundError(f"Missing energy CSV: {csv_path}")
             if provenance is None or provenance != _read_provenance(
@@ -348,6 +417,21 @@ class AnalyzeStacking:
                 raise ValueError(
                     f"Missing or incompatible optimization provenance for {csv_path}."
                 )
+            if provenance["route"] == "CRYSTAL23":
+                optimized = csv_path.resolve().parent / "optimized"
+                if folder.resolve() != optimized or any(
+                    Path(f).resolve().parent != optimized for f in files
+                ):
+                    raise ValueError(
+                        f"CRYSTAL23 energies in {csv_path} require optimized CIFs "
+                        f"from {optimized}. Check the supplied folder {folder}."
+                    )
+            elif provenance.get("fixed_cell"):
+                if folder.resolve().name != provenance.get("output_folder"):
+                    raise ValueError(
+                        f"Fixed-cell energies belong to {provenance.get('output_folder')}. Check the supplied folder {folder}."
+                    )
+                status_fields = ("stopped_due_to_max_steps",)
             _validate_energy_csv(csv_path, "structure", *status_fields)
             table = pd.read_csv(
                 csv_path,
@@ -361,6 +445,15 @@ class AnalyzeStacking:
                 raise ValueError(
                     f"Energy table {csv_path} does not match the supplied CIFs."
                 )
+            if (
+                provenance["route"] == "ASE"
+                and "stopped_due_to_max_steps" in table
+            ):
+                status_fields = ("stopped_due_to_max_steps",)
+                if table["stopped_due_to_max_steps"].dtype != bool:
+                    raise ValueError(
+                        f"Invalid ASE convergence flags in {csv_path}."
+                    )
             energies = table[[*_ENERGY_FIELDS, *status_fields]].to_dict(
                 orient="index"
             )
@@ -392,9 +485,12 @@ class AnalyzeStacking:
             _check_stage(output, "analysis", provenance, record=True)
         output.mkdir(parents=True, exist_ok=True)
         self._write_summary(summary, rows, status_fields)
-        return pd.DataFrame(
+        result = pd.DataFrame(
             rows, columns=[*self._FINAL_STRUCT_FIELDS, *status_fields]
         )
+        if _in_notebook():
+            return _NotebookTable(result, self._display_summary)
+        return result
 
     def analyze(
         self,
@@ -403,7 +499,6 @@ class AnalyzeStacking:
         input_base: str | Path | None = None,
         output_base: str | Path | None = None,
         print_values: bool | None = None,
-        source: str = "opt",
     ) -> pd.DataFrame:
         """Analyze ILD/ILS values for selected optimized COF structures.
 
@@ -413,14 +508,8 @@ class AnalyzeStacking:
         data are available, absolute and relative per-atom energies are included.
         Cells above two layers retain their rows and energies with empty descriptors.
 
-        The ``source`` argument selects the workflow stage to analyze:
-
-        - ``source="opt"`` reads normally optimized structures from
-          ``{cof_name}/4_{cof_name}_optimization`` and writes results to
-          ``{cof_name}/5_{cof_name}_analysis``.
-        - ``source="postopt"`` reads PXRD-guided fixed-cell postoptimized structures
-          from ``{cof_name}/6_{cof_name}_scaling/postopt`` and writes results to
-          ``{cof_name}/7_{cof_name}_postanalysis``.
+        Stage 4 supplies optimized structures and stage 5 receives the analysis.
+        Use analyze_folder() for a flat directory of CIFs.
 
         When only one stacking mode is analyzed, existing rows belonging to the other
         mode are preserved in the output CSV.
@@ -429,39 +518,28 @@ class AnalyzeStacking:
             cof_name: COF name used for default workflow folder naming.
             mode: Stacking mode selector: ``"incl"``, ``"serr"``, or ``"both"``.
                 Defaults to ``"both"``.
-            input_base: Optional input base-folder override. Defaults to the folder
-                determined by ``source``.
-            output_base: Optional analysis output-folder override. Defaults to the
-                folder determined by ``source``.
+            input_base: Optional input base-folder override. Defaults to stage 4.
+            output_base: Optional analysis output-folder override. Defaults to stage 5.
             print_values: Whether to print calculated ILD/ILS values to standard
                 output with two decimal places. By default, print in scripts and
                 let Jupyter display the returned table in notebooks.
-            source: Structure stage to analyze: ``"opt"`` or ``"postopt"``.
-                Defaults to ``"opt"``.
 
         Returns:
             Display table with stacking mode, filename, and ILD and ILS formatted
-            as strings to two decimal places (Å). The CSV retains full precision
+            as strings to two decimal places (Å). Notebooks also show inclined
+            and serrated slip components (Å) and available energies and
+            convergence, with relative energies in meV/atom.
+            The CSV retains full precision
             and the per-atom energy columns, individual interfaces, stored-cell
             decomposition, translation residuals and periodic-image status.
 
         Raises:
-            ValueError: If ``mode`` or ``source`` is invalid.
+            ValueError: If ``mode`` is invalid.
             FileNotFoundError: If a required structure folder is missing or contains
                 no CIF structures.
         """
-        if source not in {"opt", "postopt"}:
-            raise ValueError("source must be 'opt' or 'postopt'.")
-        default_input = (
-            f"{cof_name}/4_{cof_name}_optimization"
-            if source == "opt"
-            else f"{cof_name}/6_{cof_name}_scaling/postopt"
-        )
-        default_output = (
-            f"{cof_name}/5_{cof_name}_analysis"
-            if source == "opt"
-            else f"{cof_name}/7_{cof_name}_postanalysis"
-        )
+        default_input = f"{cof_name}/4_{cof_name}_optimization"
+        default_output = f"{cof_name}/5_{cof_name}_analysis"
         base = Path(input_base) if input_base else Path(default_input)
         output_base_path = (
             Path(output_base) if output_base else Path(default_output)
@@ -472,9 +550,7 @@ class AnalyzeStacking:
             input_base_path=base,
         )
 
-        provenance = (
-            _read_provenance(base, "optimization") if source == "opt" else None
-        )
+        provenance = _read_provenance(base, "optimization")
         if provenance is not None:
             _check_stage(output_base_path, "analysis", provenance)
         elif (
@@ -485,8 +561,10 @@ class AnalyzeStacking:
                 f"Missing optimization calculator provenance for energy analysis in {base}."
             )
         rows: list[dict[str, float | str]] = []
+        notebook = _in_notebook()
+        details = {}
         if print_values is None:
-            print_values = not _in_notebook()
+            print_values = not notebook
         for selected_mode in modes:
             folder = base / selected_mode
             files = self._collect_cifs(folder)
@@ -495,10 +573,13 @@ class AnalyzeStacking:
                 print(f"{label}:")
                 print(" ILD (Å)  ILS (Å)  Erel (eV/atom)")
             for input_file in files:
-                energy = energy_map.get(
-                    (selected_mode, Path(input_file).stem), {}
-                )
+                key = selected_mode, Path(input_file).stem
+                energy = energy_map.get(key, {})
                 metrics = self._structure_row(input_file, energy)
+                if notebook:
+                    details[key] = metrics.copy()
+                # Keep the ASE flag in the notebook view, outside the stage 5 CSV.
+                metrics.pop("stopped_due_to_max_steps", None)
                 energy_rel = float(
                     energy.get("energy_rel_eV_per_atom", float("nan"))
                 )
@@ -541,6 +622,10 @@ class AnalyzeStacking:
                 .map("{:.2f}".format, na_action="ignore")
                 .fillna("")
             )
+        if notebook:
+            return _NotebookTable(
+                table, partial(self._display_summary, details=details)
+            )
         return table
 
     def run(
@@ -550,7 +635,6 @@ class AnalyzeStacking:
         input_base: str | Path | None = None,
         output_base: str | Path | None = None,
         print_values: bool | None = None,
-        source: str = "opt",
     ) -> pd.DataFrame:
         """Backward-compatible alias for :meth:`analyze`.
 
@@ -561,8 +645,6 @@ class AnalyzeStacking:
             input_base: Optional input base-folder override.
             output_base: Optional analysis output-folder override.
             print_values: Whether to print calculated ILD/ILS values. The default prints outside notebooks.
-            source: Structure stage to analyze: ``"opt"`` or ``"postopt"``.
-                Defaults to ``"opt"``.
         """
         return self.analyze(
             cof_name=cof_name,
@@ -570,7 +652,6 @@ class AnalyzeStacking:
             input_base=input_base,
             output_base=output_base,
             print_values=print_values,
-            source=source,
         )
 
 
@@ -578,8 +659,7 @@ class AnalyzeStacking:
 class VisualizeCOF:
     """Visualize COF structures interactively with py3Dmol.
 
-    The viewer supports normal optimized structures, PXRD-guided postoptimized
-    structures, and single-layer structures. Structures can be expanded into
+    The viewer supports optimized and single-layer structures. Structures can be expanded into
     supercells before visualization to make the stacking arrangement easier to
     inspect.
 
@@ -737,15 +817,13 @@ class VisualizeCOF:
         cof_name: str,
         mode: str = "both",
         input_base: str | Path | None = None,
-        source: str = "opt",
         add_unit_cell: bool = True,
         supercell_size_serr: tuple[int, int, int] = (2, 2, 1),
         supercell_size_incl: tuple[int, int, int] = (2, 2, 2),
     ):
         """Visualize optimized COF structures for selected stacking mode(s).
 
-        The ``source`` argument selects whether normally optimized or PXRD-guided
-        postoptimized structures are displayed. Each structure is expanded into a
+        Each optimized structure is expanded into a
         mode-specific supercell before visualization, and its calculated ILD and ILS
         values are printed.
 
@@ -753,10 +831,7 @@ class VisualizeCOF:
             cof_name: COF name used for default workflow folder naming.
             mode: Stacking mode selector: ``"incl"``, ``"serr"``, or ``"both"``.
                 Defaults to ``"both"``.
-            input_base: Optional input base-folder override. Defaults to the folder
-                determined by ``source``.
-            source: Structure stage to visualize: ``"opt"`` or ``"postopt"``.
-                Defaults to ``"opt"``.
+            input_base: Optional input base-folder override. Defaults to stage 4.
             add_unit_cell: Whether to display the crystallographic unit cell.
                 Defaults to ``True``.
             supercell_size_serr: Supercell replication used for serrated structures.
@@ -768,24 +843,13 @@ class VisualizeCOF:
             List of generated py3Dmol view objects.
 
         Raises:
-            ValueError: If ``mode`` or ``source`` is invalid.
+            ValueError: If ``mode`` is invalid.
             FileNotFoundError: If the required structure folders or CIF files are
                 missing.
         """
         analyzer = AnalyzeStacking()
 
-        if source not in {"opt", "postopt"}:
-            raise ValueError("source must be 'opt' or 'postopt'.")
-
-        base = (
-            Path(input_base)
-            if input_base
-            else Path(
-                f"{cof_name}/4_{cof_name}_optimization"
-                if source == "opt"
-                else f"{cof_name}/6_{cof_name}_scaling/postopt"
-            )
-        )
+        base = Path(input_base or f"{cof_name}/4_{cof_name}_optimization")
         modes = analyzer._resolve_modes(mode)
 
         views = []

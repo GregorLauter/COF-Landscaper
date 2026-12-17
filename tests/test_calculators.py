@@ -1,5 +1,6 @@
 import importlib
 import inspect
+import json
 import warnings
 from pathlib import Path
 
@@ -347,8 +348,12 @@ def test_run_preopt_can_disable_fix_z_for_single_run(
 
 
 @pytest.mark.unit
-def test_optimisation_preserves_cif_reader_warnings(tmp_path: Path) -> None:
+@pytest.mark.parametrize("notebook", [False, True])
+def test_optimisation_preserves_cif_reader_warnings(
+    tmp_path: Path, monkeypatch, notebook
+) -> None:
     """A CIF format warning remains visible during and after an optimisation."""
+    monkeypatch.setattr(cl.utilities, "_in_notebook", lambda: notebook)
     source = tmp_path / "copper.cif"
     write(source, bulk("Cu", "fcc", a=3.6, cubic=True))
     source.write_text("#\\#CIF_2.0\n" + source.read_text())
@@ -410,12 +415,10 @@ def test_run_fixed_uses_atoms_directly(
     monkeypatch.setattr(calc_mod, "read_sites", lambda _path, **_kwargs: atoms)
     monkeypatch.setattr(calc_mod, "FrechetCellFilter", fail_filter)
     monkeypatch.setattr(calc_mod, "LBFGS", _DummyOptimizer)
-    input_dir = tmp_path / "cof-a" / "6_cof-a_scaling" / "scaling" / "serr"
-    input_dir.mkdir(parents=True)
-    (input_dir / "scaled.cif").write_text("data_dummy\n", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
     opt = GeometryOpt(fix_z=False, calculator=EMT())
-    assert opt.run_fixed("cof-a", "serr") == {"serr/scaled": True}
+    assert opt._optimize_cof(
+        str(tmp_path / "a.cif"), str(tmp_path / "b.cif"), fixed_cell=True
+    )
     assert seen["target"] is atoms
 
 
@@ -457,104 +460,119 @@ def test_geometry_opt_run_routes_both_modes(
 
 
 @pytest.mark.unit
-def test_run_routes_one_scaled_cif_to_postopt(
+def test_fixed_batch_energy_provenance_and_analysis(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """This test ensures the public postopt workflow preserves the scaled CIF filename."""
-    input_dir = tmp_path / "cof-a" / "6_cof-a_scaling" / "scaling" / "serr"
-    input_dir.mkdir(parents=True)
-    source = input_dir / "scaled_1.0237.cif"
-    source.write_text("data_dummy\n", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
-    opt = GeometryOpt(calculator=EMT())
-    seen: dict[str, str] = {}
-
-    def fake_optimize(
-        input_path: str,
-        output_path: str,
-        fixed_cell: bool = False,
-    ) -> bool:
-        _ = fixed_cell
-        seen.update(input=input_path, output=output_path)
-        return True
-
-    monkeypatch.setattr(
-        opt,
-        "_optimize_cof",
-        fake_optimize,
+    from coflandscaper._internal.site_identity import (
+        SITE_ID,
+        read_sites,
+        write_sites,
     )
-    assert opt.run_fixed("cof-a", "serr") == {"serr/scaled_1.0237": True}
-    assert seen == {
-        "input": "cof-a/6_cof-a_scaling/scaling/serr/scaled_1.0237.cif",
-        "output": "cof-a/6_cof-a_scaling/postopt/serr/scaled_1.0237.cif",
-    }
 
-
-@pytest.mark.unit
-def test_run_requires_unambiguous_scaled_cif(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """This test ensures postopt CIF selection is explicit when scaling outputs are ambiguous."""
-    input_dir = tmp_path / "cof-a" / "6_cof-a_scaling" / "scaling" / "incl"
-    input_dir.mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
-    opt = GeometryOpt(calculator=EMT())
-    monkeypatch.setattr(opt, "_optimize_cof", lambda *_args, **_kwargs: True)
-    with pytest.raises(FileNotFoundError, match="No CIF files"):
-        opt.run_fixed("cof-a", "incl")
-    for filename in ["a.cif", "b.cif"]:
-        (input_dir / filename).write_text("data_dummy\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="Multiple CIF"):
-        opt.run_fixed("cof-a", "incl")
-    assert opt.run_fixed("cof-a", "incl", source_cif="b.cif") == {
-        "incl/b": True
-    }
-
-
-@pytest.mark.unit
-def test_run_both_routes_modes_independently(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """This test ensures both mode folders are processed independently."""
-    for mode in ["serr", "incl"]:
-        input_dir = tmp_path / "cof-a" / "6_cof-a_scaling" / "scaling" / mode
-        input_dir.mkdir(parents=True)
-        (input_dir / f"{mode}.cif").write_text(
-            "data_dummy\n", encoding="utf-8"
+    folder = Path("corrected")
+    folder.mkdir()
+    for name, height in [("001", 6), ("odd name_angle", 8)]:
+        atoms = Atoms(
+            "Cu2",
+            cell=[6, 6, height],
+            positions=[[0, 0, 0], [0, 0, height / 2]],
+            pbc=True,
         )
-    monkeypatch.chdir(tmp_path)
-    opt = GeometryOpt(calculator=EMT())
-    seen: list[tuple[str, str]] = []
+        atoms.new_array(SITE_ID, np.array(["CuCL0L0P1N2", "CuCL0L1P1N2"]))
+        write_sites(folder / f"{name}.cif", atoms)
+    calc = EMT()
+    opt = GeometryOpt(calculator=calc, fmax=0.012, max_steps=2)
+    seen = []
 
-    def record_optimization(
-        input_path: str,
-        output_path: str,
-        fixed_cell: bool = False,
-    ) -> bool:
-        _ = fixed_cell
-        seen.append((input_path, output_path))
-        return True
+    def run(dyn, fmax, steps):
+        assert dyn.atoms.calc is calc
+        seen.append((fmax, steps))
+        return len(seen) == 1
 
-    monkeypatch.setattr(
-        opt,
-        "_optimize_cof",
-        record_optimization,
-    )
-
-    assert opt.run_fixed("cof-a", "both") == {
-        "serr/serr": True,
-        "incl/incl": True,
+    monkeypatch.setattr(calc_mod.LBFGS, "run", run)
+    with pytest.warns(UserWarning, match="did not converge"):
+        assert opt.run_fixed() == {"001": True, "odd name_angle": False}
+    assert seen == [(0.012, 2)] * 2
+    stamp = json.loads(Path("optimization_provenance.json").read_text())
+    assert stamp["route"] == "ASE"
+    assert stamp["calculator"].endswith(".EMT")
+    assert stamp["fixed_cell"] is True
+    assert stamp["optimization"] == {
+        "max_steps": 2,
+        "fix_z": False,
+        "fmax": 0.012,
     }
-    assert seen == [
-        (
-            "cof-a/6_cof-a_scaling/scaling/serr/serr.cif",
-            "cof-a/6_cof-a_scaling/postopt/serr/serr.cif",
-        ),
-        (
-            "cof-a/6_cof-a_scaling/scaling/incl/incl.cif",
-            "cof-a/6_cof-a_scaling/postopt/incl/incl.cif",
-        ),
+    table = pd.read_csv("energies.csv", dtype={"structure": str})
+    assert list(table) == [
+        "structure",
+        "n_atoms",
+        "energy_eV",
+        "energy_eV_per_atom",
+        "energy_rel_eV_per_atom",
+        "stopped_due_to_max_steps",
     ]
+    assert table.structure.tolist() == ["001", "odd name_angle"]
+    assert table.stopped_due_to_max_steps.tolist() == [False, True]
+    assert table.n_atoms.tolist() == [2, 2]
+    per_atom = table.energy_eV / 2
+    np.testing.assert_allclose(table.energy_eV_per_atom, per_atom)
+    np.testing.assert_allclose(
+        table.energy_rel_eV_per_atom, per_atom - per_atom.min()
+    )
+    for row in table.itertuples():
+        name = f"{row.structure}.cif"
+        original = read_sites(folder / name, required=True)
+        result = read_sites(Path("optimized") / name, required=True)
+        np.testing.assert_allclose(result.cell, original.cell)
+        np.testing.assert_array_equal(
+            result.arrays[SITE_ID], original.arrays[SITE_ID]
+        )
+        result.calc = calc
+        assert result.get_potential_energy() == pytest.approx(row.energy_eV)
+    summary = cl.AnalyzeStacking().analyze_folder("optimized")
+    assert summary.filename.tolist() == ["001.cif", "odd name_angle.cif"]
+    assert summary.layers.tolist() == [2, 2]
+    assert summary.stopped_due_to_max_steps.tolist() == [False, True]
+    saved = pd.read_csv("analysis/final_structures.csv")
+    assert saved.stopped_due_to_max_steps.tolist() == [False, True]
+    np.testing.assert_allclose(saved.energy_eV, table.energy_eV)
+    with pytest.raises(
+        ValueError, match="Fixed-cell energies belong to optimized"
+    ):
+        cl.AnalyzeStacking().analyze_folder("corrected")
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="provenance"):
+        GeometryOpt(calculator=EMT(), fmax=0.02).run_fixed()
+    with pytest.raises(FileExistsError, match="Existing"):
+        opt.run_fixed()
+    assert {
+        p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()
+    } == before
+
+
+@pytest.mark.unit
+def test_fixed_selection_requires_identified_inputs(tmp_path: Path) -> None:
+    from coflandscaper._internal.site_identity import SITE_ID, write_sites
+
+    folder = tmp_path / "batch"
+    folder.mkdir()
+    opt = GeometryOpt(calculator=EMT())
+    with pytest.raises(FileNotFoundError, match="No CIF"):
+        opt.run_fixed(folder)
+    with pytest.raises(FileNotFoundError, match="Source CIF"):
+        opt.run_fixed(folder, source_cif="missing.cif")
+    atoms = Atoms("Cu", cell=[6, 6, 8], pbc=True)
+    write_sites(folder / "b.cif", atoms)
+    atoms.new_array(SITE_ID, np.array(["CuCL0L0P1N1"]))
+    write_sites(folder / "a.cif", atoms)
+    with pytest.raises(ValueError, match="identit"):
+        opt.run_fixed(folder)
+    assert not (tmp_path / "optimization_provenance.json").exists()
+    out = tmp_path / "custom" / "geometries"
+    assert opt.run_fixed(folder, out, source_cif="a.cif") == {"a": True}
+    assert [p.name for p in out.iterdir()] == ["a.cif"]
+    assert (out.parent / "energies.csv").is_file()
 
 
 @pytest.fixture
@@ -1266,9 +1284,13 @@ def test_removed_routing_keyword() -> None:
         cl.VisualizeCOF.visualize_cof,
         cl.PXRD.run,
         cl.PXRD.extract_peaks,
-        cl.PXRD.extract_peak_regions,
+        cl.GeometryOpt.run_fixed,
+        cl.PXRD.suggest_peak_regions,
+        cl.PXRD.peak_position_diagnostics,
+        cl.PXRD.generate_corrected_cif,
         cl.PXRD.plot_sim,
         cl.PXRD.plot_sim_vs_exp,
     )
     for method in methods:
         assert "dft" not in inspect.signature(method).parameters
+        assert "source" not in inspect.signature(method).parameters

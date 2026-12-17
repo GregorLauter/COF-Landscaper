@@ -292,6 +292,36 @@ def test_standalone_refinement(tmp_path, monkeypatch) -> None:
     assert set(pores.structure) == set(cases)
 
 
+def test_refinement_energies_require_optimized_geometries(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "custom-refinement"
+    source = _candidate(root, "sample", 2)
+    calc = CrystalOpt()
+    (job,) = calc.prepare_refinement(root)
+    analyzer = AnalyzeStacking()
+    geometry = analyzer.analyze_folder(source.parent, tmp_path / "geometry")
+    assert geometry.ILD.tolist() == pytest.approx([3.5])
+    assert geometry.energy_eV.isna().all()
+
+    completed_output(job, -2)
+    csv_path = calc.read_refinement(root)
+    final = root / "optimized" / source.name
+    assert len(read_sites(source)) == len(read_sites(final))
+    output = tmp_path / "custom-analysis"
+    result = analyzer.analyze_folder(final.parent, output, energy_csv=csv_path)
+    assert result.filename.tolist() == [source.name]
+    assert result.energy_eV.tolist() == pytest.approx([-2 * dft.HARTREE_TO_EV])
+
+    saved = {p.name: p.read_bytes() for p in output.iterdir()}
+    with pytest.raises(ValueError, match=r"CRYSTAL23.*optimized"):
+        analyzer.analyze_folder(source.parent, output)
+    assert {p.name: p.read_bytes() for p in output.iterdir()} == saved
+    with pytest.raises(ValueError, match=r"CRYSTAL23.*optimized"):
+        analyzer.analyze_folder(source.parent, energy_csv=csv_path)
+    assert not (root / "analysis").exists()
+
+
 def test_refinement_rejects_incompatible_or_partial_results(
     tmp_path: Path,
 ) -> None:

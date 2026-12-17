@@ -1,9 +1,12 @@
 import csv
+import json
+import warnings
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
-from coflandscaper import AnalyzeStacking, VisualizeCOF
+from coflandscaper import AnalyzeStacking, VisualizeCOF, utilities
 
 
 def _energy(value, relative):
@@ -13,6 +16,26 @@ def _energy(value, relative):
         "energy_eV_per_atom": value,
         "energy_rel_eV_per_atom": relative,
     }
+
+
+def test_package_warning_routing(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(utilities, "_in_notebook", lambda: False)
+    with pytest.warns(UserWarning, match=r"^original$"):
+        utilities._warn("original", notebook_message="brief")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("ignore", UserWarning)
+        utilities._warn("ignored")
+        assert not caught
+        warnings.simplefilter("error", UserWarning)
+        with pytest.raises(UserWarning, match=r"^escalated$"):
+            utilities._warn("escalated")
+        monkeypatch.setattr(utilities, "_in_notebook", lambda: True)
+        utilities._warn("original", notebook_message="brief")
+        utilities._warn("second")
+        assert not caught
+    output = capsys.readouterr()
+    assert output.out == "⚠ brief\n⚠ second\n"
+    assert not output.err
 
 
 def test_resolve_modes() -> None:
@@ -141,6 +164,130 @@ def test_run_writes_expected_csv_schema_for_both_modes(
     }
 
 
+@pytest.mark.parametrize("route", ["standard", "DFT", "PXRD"])
+def test_notebook_stacking_summary(
+    tmp_path, monkeypatch, capsys, route
+) -> None:
+    monkeypatch.setattr(
+        "coflandscaper._internal.analyze._in_notebook", lambda: True
+    )
+    analyzer = AnalyzeStacking()
+    folder = tmp_path / ("serr" if route == "standard" else "optimized")
+    folder.mkdir()
+    names = ["cell.A", "cell.B"]
+    if route != "PXRD":
+        names.append("cell.C")
+    for name in names:
+        (folder / f"{name}.cif").touch()
+
+    def metrics(path):
+        if Path(path).stem == "cell.C":
+            return {"layers": 4, "n_atoms": 4}
+        slipped = Path(path).stem == "cell.B"
+        return {
+            "layers": 2,
+            "n_atoms": 4,
+            "ILD": 3.456789,
+            "ILS": 1.234567 if slipped else 0.0,
+            "inclined_magnitude": 0.246812 if slipped else 0.0,
+            "mean_internal": 1.215678 if slipped else 0.0,
+        }
+
+    monkeypatch.setattr(analyzer, "_compute_metrics", metrics)
+    provenance: dict[str, object] = {
+        "route": "ASE",
+        "calculator": "EMT",
+        "settings": {},
+    }
+    energies = pd.DataFrame(
+        {
+            "structure": ["cell.A", "cell.B", "cell.C"],
+            "n_atoms": 4,
+            "energy_eV_per_atom": [-7.123456789, -7.121111100, -7.118765411],
+            "energy_rel_eV_per_atom": [0.0, 0.002345689, 0.004691378],
+        }
+    )
+    energies["energy_eV"] = 4 * energies.energy_eV_per_atom
+    csv_name = "energies.csv"
+    if route == "DFT":
+        provenance.update(route="CRYSTAL23", calculator="CRYSTAL23")
+        energies["optimization_status"] = [
+            "converged",
+            "unconverged",
+            "unknown",
+        ]
+        energies["stop_reason"] = [
+            "four_tests",
+            "max_geometry_cycles",
+            "unknown",
+        ]
+        energies["program_status"] = ["completed", "failed", "completed"]
+    else:
+        energies = energies.iloc[:2].copy()
+        energies["stopped_due_to_max_steps"] = [False, True]
+        if route == "standard":
+            csv_name = "test_opt_energies.csv"
+            energies["stacking_mode"] = "serr"
+        else:
+            provenance.update(fixed_cell=True, output_folder="optimized")
+    (tmp_path / "optimization_provenance.json").write_text(
+        json.dumps(provenance)
+    )
+    energies.to_csv(tmp_path / csv_name, index=False)
+    output = tmp_path / "analysis"
+    if route == "standard":
+        result = analyzer.analyze("test", "serr", tmp_path, output)
+        assert list(result) == ["Stacking", "filename", "ILD", "ILS"]
+        assert result.ILD.tolist() == ["3.46", "3.46", ""]
+    else:
+        result = analyzer.analyze_folder(folder)
+        assert result.ILD.iloc[0] == 3.456789
+        assert result.inclined_magnitude.iloc[1] == 0.246812
+        assert result.mean_internal.iloc[1] == 1.215678
+        assert result.energy_rel_eV_per_atom.iloc[1] == 0.002345689
+        assert result.Stacking.isna().all()
+    assert not capsys.readouterr().out
+    columns = [
+        "Structure",
+        "ILD (Å)",
+        "ILS (Å)",
+        "ILS inclined (Å)",
+        "ILS serrated (Å)",
+        "E (eV/atom)",
+        "ΔE (meV/atom)",
+        "Converged",
+    ]
+    expected = [
+        ["cell.A", "3.46", "0.00", "0.00", "0.00", "-7.1235", "0.00", "Yes"],
+        ["cell.B", "3.46", "1.23", "0.25", "1.22", "-7.1211", "2.35", "No"],
+    ]
+    if route == "DFT":
+        expected.append(["cell.C", "—", "—", "—", "—", "-7.1188", "4.69", "—"])
+    if route == "standard":
+        expected.append(["cell.C", "—", "—", "—", "—", "—", "—", "—"])
+        columns.insert(0, "Stacking")
+        expected = [["serr", *row] for row in expected]
+    display = pd.DataFrame(expected, columns=columns)
+    assert result._repr_html_() == display.to_html(index=False)
+    result.loc[0, "ILD"] = "3.55" if route == "standard" else 3.55
+    display.loc[0, "ILD (Å)"] = "3.55"
+    assert result._repr_html_() == display.to_html(index=False)
+    with (output / "final_structures.csv").open() as handle:
+        rows = list(csv.DictReader(handle))
+    assert rows[0]["filename"] == "cell.A.cif"
+    assert rows[0]["ILD"] == "3.456789"
+    assert rows[1]["inclined_magnitude"] == "0.246812"
+    assert rows[1]["mean_internal"] == "1.215678"
+    assert rows[0]["energy_eV_per_atom"] == "-7.123456789"
+    assert rows[1]["energy_rel_eV_per_atom"] == "0.002345689"
+    if route == "DFT":
+        assert rows[1]["stop_reason"] == "max_geometry_cycles"
+    elif route == "PXRD":
+        assert rows[1]["stopped_due_to_max_steps"] == "True"
+    else:
+        assert "stopped_due_to_max_steps" not in rows[0]
+
+
 def test_run_uses_standard_mode_folder_and_filename(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -161,7 +308,10 @@ def test_run_uses_standard_mode_folder_and_filename(
     monkeypatch.setattr(analyzer, "_load_energy_map", lambda **_kwargs: {})
 
     out_dir = tmp_path / "analysis"
-    analyzer.run(
+    monkeypatch.setattr(
+        "coflandscaper._internal.analyze._in_notebook", lambda: True
+    )
+    result = analyzer.run(
         cof_name="cof-a",
         mode="serr",
         input_base=tmp_path / "in",
@@ -170,6 +320,9 @@ def test_run_uses_standard_mode_folder_and_filename(
     )
 
     assert seen_folders == ["serr"]
+    assert result._repr_html_().count("<td>—</td>") == 2
+    assert "Converged" not in result._repr_html_()
+    assert "eV/atom" not in result._repr_html_()
     assert (out_dir / "final_structures.csv").exists()
 
 
@@ -257,21 +410,11 @@ def test_run_merges_with_existing_final_structures_csv(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("source", "expected_input", "expected_output"),
-    [
-        ("opt", "4_cof-a_optimization", "5_cof-a_analysis"),
-        ("postopt", "6_cof-a_scaling/postopt", "7_cof-a_postanalysis"),
-    ],
-)
-def test_analyze_source_routing(
+def test_analyze_stage_routing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    source: str,
-    expected_input: str,
-    expected_output: str,
 ) -> None:
-    """This test ensures analysis routes each supported source to its stage folders."""
+    """Standard analysis uses stages 4 and 5."""
     analyzer = AnalyzeStacking()
     seen: dict[str, Path] = {}
 
@@ -285,10 +428,10 @@ def test_analyze_source_routing(
     )
     monkeypatch.setattr(analyzer, "_load_energy_map", lambda **_kwargs: {})
     monkeypatch.chdir(tmp_path)
-    analyzer.run("cof-a", mode="serr", source=source, print_values=False)
-    assert seen["input"] == Path("cof-a") / expected_input
+    analyzer.run("cof-a", mode="serr", print_values=False)
+    assert seen["input"] == Path("cof-a") / "4_cof-a_optimization"
     assert (
-        tmp_path / "cof-a" / expected_output / "final_structures.csv"
+        tmp_path / "cof-a" / "5_cof-a_analysis" / "final_structures.csv"
     ).exists()
 
 
@@ -316,28 +459,19 @@ def test_analyze_explicit_paths_override_source(
     analyzer.run(
         "cof-a",
         mode="serr",
-        source="postopt",
         input_base=tmp_path / "input",
         output_base=tmp_path / "output",
         print_values=False,
     )
     assert seen == [tmp_path / "input" / "serr"]
     assert (tmp_path / "output" / "final_structures.csv").exists()
-    with pytest.raises(ValueError, match="source must be"):
-        analyzer.run("cof-a", source="invalid")
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("source", "expected_base"),
-    [("opt", "4_cof-a_optimization"), ("postopt", "6_cof-a_scaling/postopt")],
-)
-def test_visualize_cof_source_routing(
+def test_visualize_cof_stage_routing(
     monkeypatch: pytest.MonkeyPatch,
-    source: str,
-    expected_base: str,
 ) -> None:
-    """This test ensures visualization selects the source-specific input base without rendering."""
+    """This test ensures visualization selects the stage-4 input base without rendering."""
     visualizer = VisualizeCOF()
     seen: list[Path] = []
 
@@ -350,10 +484,8 @@ def test_visualize_cof_source_routing(
         "_collect_cifs",
         fake_collect,
     )
-    visualizer.visualize_cof("cof-a", mode="serr", source=source)
-    assert seen == [Path("cof-a") / expected_base / "serr"]
-    with pytest.raises(ValueError, match="source must be"):
-        visualizer.visualize_cof("cof-a", source="invalid")
+    visualizer.visualize_cof("cof-a", mode="serr")
+    assert seen == [Path("cof-a") / "4_cof-a_optimization" / "serr"]
 
 
 def test_flat_dft_cif_and_named_single_layer(

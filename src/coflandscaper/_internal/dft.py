@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import hashlib
 import re
-import warnings
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -44,6 +43,7 @@ from .utilities import (
     _opt_energy_path,
     _read_provenance,
     _validate_energy_csv,
+    _warn,
     optimization_layer_counts,
 )
 
@@ -629,9 +629,9 @@ class Crystal:
                         f"Invalid CRYSTAL input {cif}: {exc}"
                     ) from exc
                 except Exception as exc:
-                    warnings.warn(
+                    _warn(
                         f"CRYSTAL conversion failed for {cif}: {exc}",
-                        stacklevel=2,
+                        notebook_message=f"{cif.name}: CRYSTAL conversion failed. {exc}",
                     )
                     continue
                 if not path.exists():

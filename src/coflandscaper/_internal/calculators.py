@@ -8,7 +8,6 @@ import json
 import os
 import re
 import uuid
-import warnings
 from collections.abc import Callable, Mapping
 from importlib import import_module
 from pathlib import Path
@@ -39,6 +38,7 @@ from .utilities import (
     _normalize_energies,
     _opt_energy_path,
     _validate_energy_csv,
+    _warn,
     optimization_layer_counts,
     positive_layer_count,
 )
@@ -609,7 +609,14 @@ class GeometryOpt:
             )
             if preopt_name is not None:
                 raise RuntimeError(message)
-            warnings.warn(message, category=UserWarning, stacklevel=2)
+            _warn(
+                message,
+                notebook_message=(
+                    f"{Path(input_path).name}: Geometry optimization did not converge "
+                    f"within {self._max_steps} steps (fmax={fmax:g} eV/Å). "
+                    f"Saved an unconverged intermediate to {output_path}."
+                ),
+            )
         return bool(converged)
 
     def optimize_cof(
@@ -806,94 +813,95 @@ class GeometryOpt:
 
     def run_fixed(
         self,
-        cof_name: str,
-        mode: str,
-        input_folder: str | None = None,
-        output_folder: str | None = None,
-        source_cif: str | None = None,
+        input_folder: str | Path = "corrected",
+        output_folder: str | Path | None = None,
+        *,
+        source_cif: str | Path | None = None,
     ) -> dict[str, bool]:
-        """Relax PXRD-scaled structures while keeping the complete unit cell fixed.
+        """Relax identified CIFs at fixed cell with the configured ASE calculator.
 
-        This method is intended for the post-scaling refinement stage. Atomic
-        coordinates are optimized directly with ``LBFGS(atoms)`` while the lattice
-        vectors and cell parameters remain unchanged.
+        Process all CIFs in input_folder, or select one source_cif by absolute
+        path or by name relative to input_folder. Keep the original filenames
+        and layer counts. LBFGS moves atoms freely unless fix_z was requested.
 
-        Atomic z coordinates are not constrained by this method itself. They remain
-        free unless ``fix_z=True`` was explicitly set when constructing ``GeometryOpt``.
-
-        Args:
-            cof_name: COF name used for default path construction.
-            mode: Stacking mode selector: ``"serr"``, ``"incl"``, or ``"both"``.
-            input_folder: Optional explicit scaling-stage input folder. Defaults to
-                the mode-specific folder under
-                ``{cof_name}/6_{cof_name}_scaling/scaling``.
-            output_folder: Optional explicit postoptimization output folder. Defaults
-                to the mode-specific folder under
-                ``{cof_name}/6_{cof_name}_scaling/postopt``.
-            source_cif: Optional input CIF filename. If omitted, the input folder must
-                contain exactly one CIF file.
-
-        Returns:
-            Mapping from ``"mode/structure"`` to convergence status for each
-            processed CIF.
-
-        Raises:
-            FileNotFoundError: If the requested input folder or CIF is missing.
-            ValueError: If explicit folders are used with ``mode="both"`` or the input
-                folder contains multiple CIF files without ``source_cif``.
+        The default output is optimized/ beside input_folder. Its parent holds
+        energies.csv (relative to the lowest energy per atom in this batch)
+        and optimization_provenance.json. Use a fresh location for a new batch.
+        Return convergence by structure stem. A False entry denotes a saved
+        intermediate geometry that did not reach the force threshold.
         """
-        from .ild_ils_utils import get_mode_folders
+        folder = Path(input_folder)
+        output = (
+            Path(output_folder)
+            if output_folder is not None
+            else folder.parent / "optimized"
+        )
+        root = output.parent
+        if source_cif is None:
+            inputs = sorted(
+                p
+                for p in folder.glob("*")
+                if p.is_file() and p.suffix.lower() == ".cif"
+            )
+            if not inputs:
+                raise FileNotFoundError(f"No CIF files found in: {folder}")
+        else:
+            source = folder / source_cif
+            if not source.is_file() or source.suffix.lower() != ".cif":
+                raise FileNotFoundError(f"Source CIF not found: {source}")
+            inputs = [source]
 
-        selected_modes = [
-            Path(folder).name for folder in get_mode_folders(cof_name, mode)
-        ]
-        if len(selected_modes) > 1 and (
-            input_folder is not None or output_folder is not None
-        ):
+        if len({path.stem for path in inputs}) != len(inputs):
             raise ValueError(
-                "input_folder and output_folder cannot be used with mode='both'; "
-                "use the default mode-routed folders."
+                "Fixed-cell CIFs must have distinct structure names."
             )
-
-        convergence_by_structure: dict[str, bool] = {}
-        for selected_mode in selected_modes:
-            input_dir = Path(
-                input_folder
-                or f"{cof_name}/6_{cof_name}_scaling/scaling/{selected_mode}"
+        provenance = self._optimization_provenance()
+        provenance["fixed_cell"] = True
+        # Input and output CIFs deliberately have identical filenames.
+        provenance["output_folder"] = output.resolve().name
+        _check_stage(root, "optimization", provenance)
+        csv_path = root / "energies.csv"
+        _validate_energy_csv(csv_path, "structure", "stopped_due_to_max_steps")
+        if csv_path.exists() or any(
+            p.suffix.lower() == ".cif" for p in output.glob("*")
+        ):
+            raise FileExistsError(
+                f"Existing fixed-cell results in {root}. Use a fresh output location."
             )
-            output_dir = Path(
-                output_folder
-                or f"{cof_name}/6_{cof_name}_scaling/postopt/{selected_mode}"
+        for path in inputs:
+            read_sites(path, required=True)
+        _check_stage(root, "optimization", provenance, record=True)
+        output.mkdir(parents=True, exist_ok=True)
+        convergence = {}
+        rows = []
+        for path in inputs:
+            target = output / path.name
+            converged = self._optimize_cof(
+                str(path), str(target), fixed_cell=True
             )
-            if source_cif is None:
-                cif_files = sorted(input_dir.glob("*.cif"))
-                if not cif_files:
-                    raise FileNotFoundError(
-                        f"No CIF files found in: {input_dir}"
-                    )
-                if len(cif_files) > 1:
-                    raise ValueError(
-                        f"Multiple CIF files found in {input_dir}; "
-                        "specify source_cif."
-                    )
-                input_path = cif_files[0]
-            else:
-                input_path = input_dir / source_cif
-                if not input_path.is_file():
-                    raise FileNotFoundError(
-                        f"Source CIF not found: {input_path}"
-                    )
-
-            output_dir.mkdir(parents=True, exist_ok=True)
-            convergence_by_structure[f"{selected_mode}/{input_path.stem}"] = (
-                self._optimize_cof(
-                    str(input_path),
-                    str(output_dir / input_path.name),
-                    fixed_cell=True,
-                )
+            convergence[path.stem] = converged
+            atoms = read_sites(target, required=True)
+            atoms.calc = self.calc
+            energy = float(atoms.get_potential_energy())
+            if not np.isfinite(energy):
+                raise ValueError(f"Non-finite fixed-cell energy for {target}.")
+            rows.append(
+                {
+                    "structure": path.stem,
+                    "n_atoms": len(atoms),
+                    "energy_eV": energy,
+                    "stopped_due_to_max_steps": not converged,
+                }
             )
-
-        return convergence_by_structure
+        table = pd.DataFrame(rows)
+        _normalize_energies(table)
+        table.to_csv(
+            csv_path,
+            columns=["structure", *_ENERGY_FIELDS, "stopped_due_to_max_steps"],
+            index=False,
+            mode="x",
+        )
+        return convergence
 
     def _merge_with_existing_energy_csv(
         self,

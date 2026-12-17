@@ -12,7 +12,6 @@ relaxation.
 
 import re
 import shutil
-import warnings
 from pathlib import Path
 
 import matplotlib as mpl
@@ -22,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from .ild_ils_utils import get_mode_folders
-from .utilities import _validate_energy_csv
+from .utilities import _validate_energy_csv, _warn
 
 
 def _read_energy_grid(csv_path: Path) -> pd.DataFrame:
@@ -37,10 +36,13 @@ def _read_energy_grid(csv_path: Path) -> pd.DataFrame:
         report_fields = (
             ["structure", *fields] if "structure" in rows else fields
         )
-        excluded = rows.loc[~valid, report_fields].to_dict("records")
-        warnings.warn(
-            f"Excluded non-finite configurations in {csv_path}: {excluded}",
-            stacklevel=2,
+        excluded = rows.loc[~valid, report_fields]
+        _warn(
+            f"Excluded non-finite configurations in {csv_path}: {excluded.to_dict('records')}",
+            notebook_message=(
+                f"{csv_path.name}: Excluded non-finite configurations.\n"
+                f"{excluded.to_string(index=False, float_format=str)}"
+            ),
         )
     if not valid.any():
         raise ValueError(
@@ -55,9 +57,9 @@ def _read_energy_grid(csv_path: Path) -> pd.DataFrame:
         duplicates = (
             samples.loc[repeated, ["z", "L"]].to_records(index=False).tolist()
         )
-        warnings.warn(
+        _warn(
             f"Deduplicated identical records at (ILD, ILS) {duplicates} in {csv_path}.",
-            stacklevel=2,
+            notebook_message=f"{csv_path.name}: Ignored identical duplicates at (ILD, ILS) {duplicates}.",
         )
         samples = samples.loc[~repeated]
     conflicts = samples.duplicated(["z", "L"], keep=False)

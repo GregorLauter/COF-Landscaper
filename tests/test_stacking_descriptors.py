@@ -301,7 +301,10 @@ def test_multilayer_analysis_view_and_pxrd(tmp_path, monkeypatch) -> None:
     view.show.assert_called_once()
     pxrd = cl.PXRD()
     assert (
-        pxrd._load_stacking_values("demo", "opt", "incl", "sample.cif") is None
+        pxrd._load_stacking_values(
+            Path("demo/5_demo_analysis"), "incl", "sample.cif"
+        )
+        is None
     )
     xy = Path(pxrd.run("demo", "incl")["incl"]) / "sample.xy"
     assert np.loadtxt(xy)[:, 1].max() > 0

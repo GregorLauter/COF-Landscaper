@@ -13,7 +13,6 @@ sites during preprocessing.
 import os
 import shutil
 import tempfile
-import warnings
 from collections.abc import Mapping, Sequence
 from itertools import combinations, permutations
 from pathlib import Path
@@ -28,6 +27,7 @@ from pymatgen.core import Structure
 from ._pormake import BuildingBlock, Framework, Topology, pm
 from .ild_ils_matrix import ChangeIld
 from .ild_ils_utils import _unwrap_fractional_z
+from .utilities import _warn
 
 DEFAULT_X_SCALE = 0.8
 # Relative conditioning threshold for the molecular plane and projected triangle area.
@@ -1031,9 +1031,8 @@ class BuildCOF2D:
         nodes = input_paths(input_nodes, "0_node")
         linkers = input_paths(input_linkers, "0_linker")
         if input_linkers is None and not required_linkers and linkers:
-            warnings.warn(
+            _warn(
                 f"Topology '{topo}' ignores linker files in 0_linker/.",
-                stacklevel=2,
             )
             linkers = []
         if len(nodes) != required_nodes or len(linkers) != required_linkers:

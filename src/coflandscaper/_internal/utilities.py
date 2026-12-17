@@ -5,9 +5,11 @@ from __future__ import annotations
 import csv
 import json
 import sys
+import warnings
+from collections.abc import Callable
 from numbers import Integral
 from pathlib import Path
-from typing import TypedDict
+from typing import ClassVar, TypedDict
 
 import pandas as pd
 
@@ -179,6 +181,48 @@ def _in_notebook() -> bool:
         get_shell is not None
         and getattr(get_shell(), "kernel", None) is not None
     )
+
+
+def _warn(message: str, *, notebook_message: str | None = None) -> None:
+    """Print package warnings in notebooks, including for assigned results.
+
+    Notebook messages bypass Python warning filters and capture. Other callers
+    receive a native UserWarning at the same location as a direct warning.
+    """
+    if _in_notebook():
+        print(f"⚠ {notebook_message or message}")
+    else:
+        warnings.warn(message, UserWarning, stacklevel=3)
+
+
+class _NotebookTable(pd.DataFrame):
+    """Give a result a compact notebook display without changing its data."""
+
+    _metadata: ClassVar[list[str]] = ["_formatter"]
+
+    def __init__(
+        self,
+        data: pd.DataFrame,
+        formatter: Callable[
+            [pd.DataFrame], tuple[pd.DataFrame, dict[str, int]]
+        ],
+    ) -> None:
+        super().__init__(data)
+        self._formatter = formatter
+
+    def _summary(self) -> pd.DataFrame:
+        summary, decimals = self._formatter(self)
+        for column, places in decimals.items():
+            summary[column] = pd.to_numeric(summary[column]).map(
+                f"{{:.{places}f}}".format, na_action="ignore"
+            )
+        return summary
+
+    def _repr_html_(self) -> str:
+        return self._summary().to_html(index=False, na_rep="\u2014")
+
+    def _repr_pretty_(self, printer, _cycle: bool) -> None:
+        printer.text(self._summary().to_string(index=False, na_rep="\u2014"))
 
 
 def load_params(params_file: str | Path) -> dict[str, object]:
